@@ -69,6 +69,7 @@ fun MuralApp(
     accountTransitionBusy: Boolean = false,
     purchases: MinutePurchaseViewModel? = null,
     onBuyMinutes: (String, Int) -> Unit = { _, _ -> },
+    onImportPracticeFile: () -> Unit = {},
 ) {
     val reportState by vm.reportState.collectAsStateWithLifecycle()
     val accountState = account?.state?.collectAsStateWithLifecycle()?.value
@@ -152,6 +153,7 @@ fun MuralApp(
                                 vm,
                                 onChoose = { tab = 0 },
                                 onCurrentTopic = { query -> withConsent(CloudAction.CurrentTopic(query)) },
+                                onImportPracticeFile = onImportPracticeFile,
                             )
                             2 -> WordsScreen(
                                 vm = vm,
@@ -162,6 +164,7 @@ fun MuralApp(
                                         withConsent(CloudAction.StartVoice)
                                     }
                                 },
+                                onImportPracticeFile = onImportPracticeFile,
                                 selectedSection = wordsSection,
                                 onSelectSection = { wordsSection = it },
                             )
@@ -249,6 +252,31 @@ fun MuralApp(
                 PostSessionReportDialog(
                     vm = vm,
                     onDismiss = vm::dismissSessionReport,
+                )
+            }
+
+            vm.pendingImportedFile?.let { parsed ->
+                FilePracticeImportSheet(
+                    parsed = parsed,
+                    languageName = vm.language.name,
+                    onRemoveItem = vm::removePendingImportedItem,
+                    onStartCall = { title, saveAsDeck ->
+                        if (vm.confirmFilePractice(title, saveAsDeck)) {
+                            tab = 0
+                            withConsent(CloudAction.StartVoice)
+                        }
+                    },
+                    onPrepareWithoutCall = { title, saveAsDeck ->
+                        if (vm.confirmFilePractice(title, saveAsDeck)) {
+                            if (saveAsDeck) {
+                                tab = 2
+                                wordsSection = WordsSection.TOPIC_DECKS
+                            } else {
+                                tab = 0
+                            }
+                        }
+                    },
+                    onDismiss = vm::dismissPendingImportedFile,
                 )
             }
 

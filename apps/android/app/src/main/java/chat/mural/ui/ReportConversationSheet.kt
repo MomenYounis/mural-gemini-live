@@ -12,6 +12,7 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
@@ -46,18 +47,23 @@ fun ReportConversationSheet(
     val disabled = !checking && (!available || delivery == ReportDelivery.UNAVAILABLE)
     val credential = remember(excerpt) { reportExcerptContainsCredential(excerpt) }
     val canSend = available && !checking && !disabled && !sending && !sent && consent && selectedReason != null && validReportExcerpt(excerpt)
+    val scrollState = rememberScrollState()
+    val preventSheetDismissOnScroll = remember { preventSheetDismissOnScrollConnection() }
+    LaunchedEffect(sent) { scrollState.scrollTo(0) }
 
     ModalBottomSheet(onDismissRequest = onDismiss, containerColor = MuralColors.Cream,
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
-        Column(Modifier.fillMaxWidth().fillMaxHeight(.92f).imePadding().padding(horizontal = 24.dp)
+        Column(Modifier.fillMaxWidth().fillMaxHeight(.92f).imePadding().nestedScroll(preventSheetDismissOnScroll)
             .testTag("report-sheet")) {
-            Row(Modifier.fillMaxWidth().padding(bottom = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+            Row(Modifier.fillMaxWidth()
+                .forwardVerticalDragToScroll(scrollState)
+                .padding(horizontal = 24.dp).padding(bottom = 12.dp), verticalAlignment = Alignment.CenterVertically) {
                 Text(if (sent) copy.thanks else copy.title, style = MaterialTheme.typography.headlineMedium,
                     modifier = Modifier.weight(1f))
                 MuralTextButton(onClick = onDismiss) { Text(copy.close) }
             }
             if (sent) {
-                Column(Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(vertical = 16.dp),
+                Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(scrollState).padding(horizontal = 24.dp, vertical = 16.dp),
                     verticalArrangement = Arrangement.spacedBy(18.dp)) {
                     Surface(color = MuralColors.Peach, shape = RoundedCornerShape(24.dp), modifier = Modifier.fillMaxWidth()) {
                         Text(copy.success, Modifier.padding(24.dp).testTag("report-success")
@@ -65,11 +71,17 @@ fun ReportConversationSheet(
                     }
                     Text(copy.successDetail, color = MuralColors.Secondary, style = MaterialTheme.typography.bodyMedium)
                 }
-                Button(onClick = onDismiss, modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp).padding(bottom = 16.dp)) {
-                    Text(copy.done)
+                Box(
+                    Modifier
+                        .fillMaxWidth()
+                        .forwardVerticalDragToScroll(scrollState),
+                ) {
+                    Button(onClick = onDismiss, modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp).heightIn(min = 56.dp).padding(bottom = 16.dp)) {
+                        Text(copy.done)
+                    }
                 }
             } else {
-                Column(Modifier.weight(1f).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(scrollState).padding(horizontal = 24.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
                     Text(copy.intro, style = MaterialTheme.typography.bodyMedium, color = MuralColors.Secondary)
                     MuralTextField(value = excerpt, onValueChange = {
                         excerpt = boundedReportExcerpt(it); consent = false; reportID = UUID.randomUUID().toString()
@@ -125,13 +137,19 @@ fun ReportConversationSheet(
                     }, modifier = Modifier.testTag("report-support")) { Text("hi@hackmamba.io") }
                     Spacer(Modifier.height(6.dp))
                 }
-                Button(onClick = {
-                    if (canSend) {
-                        onSubmit(AIReportSubmission(reportID, languageID, selectedReason!!.wireValue, excerpt.trim(), REPORT_CONSENT_VERSION))
+                Box(
+                    Modifier
+                        .fillMaxWidth()
+                        .forwardVerticalDragToScroll(scrollState),
+                ) {
+                    Button(onClick = {
+                        if (canSend) {
+                            onSubmit(AIReportSubmission(reportID, languageID, selectedReason!!.wireValue, excerpt.trim(), REPORT_CONSENT_VERSION))
+                        }
+                    }, enabled = canSend, modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp).padding(top = 12.dp, bottom = 16.dp)
+                        .heightIn(min = 56.dp).testTag("report-send")) {
+                        Text(if (delivery == ReportDelivery.FAILED) copy.retry else copy.send)
                     }
-                }, enabled = canSend, modifier = Modifier.fillMaxWidth().padding(top = 12.dp, bottom = 16.dp)
-                    .heightIn(min = 56.dp).testTag("report-send")) {
-                    Text(if (delivery == ReportDelivery.FAILED) copy.retry else copy.send)
                 }
             }
         }

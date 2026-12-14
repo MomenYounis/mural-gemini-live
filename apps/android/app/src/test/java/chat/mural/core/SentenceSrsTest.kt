@@ -648,4 +648,86 @@ class SentenceSrsTest {
         assertEquals("Tech Interviews", theme.title)
         assertTrue(theme.situation.contains("Tech Interviews"))
     }
+
+    @Test
+    fun filePracticeMergeDetectionAndEphemeralReportsWorkWithoutPollutingWords() {
+        val now = 9_000_000_000_000L
+        val existingCard = SentenceCard(
+            id = "existing-1",
+            topic = "Old Topic",
+            languageID = "en",
+            frontText = "مقايضات",
+            backText = "trade-offs",
+            explanation = "Existing note.",
+            userOriginalMistake = "",
+            repetitionCount = 3,
+            easeFactor = 2.6f,
+            intervalDays = 14,
+            nextReviewDate = now + 14 * Sm2Calculator.DAY_MILLIS,
+        )
+        val importedItems = listOf(
+            PracticeFileItem(id = "f-1", targetText = "trade-offs", meaningText = ""),
+            PracticeFileItem(id = "f-2", targetText = "collaborate", meaningText = "يتعاون"),
+            PracticeFileItem(id = "f-3", targetText = "at", meaningText = ""),
+            PracticeFileItem(id = "f-4", targetText = "burn the midnight oil", meaningText = "يسهر للشغل"),
+        )
+
+        val (mergedAll, resolvedPack) = Sm2Calculator.mergeImportedPracticeItems(
+            existingCards = listOf(existingCard),
+            topic = "Engineering Prep",
+            languageID = "en",
+            items = importedItems,
+            nowMillis = now,
+        )
+        assertEquals(4, mergedAll.size)
+        assertEquals(4, resolvedPack.size)
+        val preserved = mergedAll.first { it.id == "existing-1" }
+        assertEquals(3, preserved.repetitionCount)
+        assertEquals(14, preserved.intervalDays)
+        assertEquals("مقايضات", preserved.frontText)
+        assertEquals("Engineering Prep", preserved.topic)
+
+        val ephemeral = Sm2Calculator.toEphemeralPracticeCards("Temp Session", "en", importedItems, now)
+        assertEquals(4, ephemeral.size)
+        assertTrue(ephemeral.all { it.id.startsWith("ephemeral:") })
+
+        val used = Sm2Calculator.detectUsedCardIDsInTranscript(
+            cards = ephemeral,
+            userPassages = listOf(
+                "We discussed the trade-offs with a cat.",
+                "Our team is collaborating and burned the midnight oil.",
+            ),
+        )
+        assertTrue("ephemeral:f-1" in used) // trade-offs
+        assertTrue("ephemeral:f-2" in used) // collaborating -> collaborate
+        assertFalse("ephemeral:f-3" in used) // "at" must NOT match "cat"
+        assertTrue("ephemeral:f-4" in used) // burned the midnight oil -> burn the midnight oil
+
+        val practiced = Sm2Calculator.applyPracticedPhrases(
+            existingCards = listOf(existingCard),
+            reportedPhrases = listOf(
+                PracticedPhrase(cardID = "ephemeral:f-2", userQuote = "Our team is collaborating"),
+            ),
+            languageID = "en",
+            sessionID = "sess-temp-1",
+            userTranscriptTexts = listOf("Our team is collaborating closely."),
+            nowMillis = now,
+            ephemeralCards = ephemeral,
+        )
+        assertEquals(listOf(existingCard), practiced.updatedCards)
+        assertTrue(practiced.creditedCardIDs.isEmpty())
+        assertEquals(1, practiced.verifiedPhrases.size)
+        assertEquals("collaborate", practiced.verifiedPhrases.single().phrase)
+
+        val toolLookup = Sm2Calculator.formatLearningPhrasesToolResult(
+            cards = emptyList(),
+            languageID = "en",
+            topic = null,
+            query = null,
+            limit = 5,
+            nowMillis = now,
+            priorityCards = ephemeral,
+        )
+        assertEquals(4, toolLookup.matchedCardIDs.size)
+    }
 }

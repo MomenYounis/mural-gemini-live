@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -26,6 +27,8 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -74,6 +77,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
@@ -81,12 +85,14 @@ import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextDirection
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.window.Dialog
 import chat.mural.MuralViewModel
 import chat.mural.R
+import chat.mural.core.SentenceCard
 import chat.mural.core.SessionRecord
 import chat.mural.core.Speaker
 import chat.mural.core.ConversationProvider
@@ -105,9 +111,15 @@ fun TalkScreen(
     onHelp: () -> Unit,
 ) {
     var typing by rememberSaveable { mutableStateOf(false) }
+    var showPracticeTargets by rememberSaveable { mutableStateOf(false) }
     var conversationChoice by rememberSaveable { mutableStateOf(false) }
     LaunchedEffect(vm.hasContinuation, vm.session?.id) {
         if (vm.hasContinuation && !vm.isRunning) conversationChoice = true
+    }
+    val practiceTargets = vm.activePracticeTargets
+    val usedTargetIds = vm.usedPracticeTargetIds
+    LaunchedEffect(practiceTargets.isEmpty()) {
+        if (practiceTargets.isEmpty()) showPracticeTargets = false
     }
     var lookup by rememberSaveable { mutableStateOf(false) }
     var lookupWord by rememberSaveable { mutableStateOf("") }
@@ -149,12 +161,40 @@ fun TalkScreen(
             .padding(horizontal = 28.dp, vertical = 8.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-        Surface(color = MuralColors.Butter.copy(alpha = .58f), shape = CircleShape) {
-            Text(
-                vm.selectedTheme?.title ?: vm.language.talkTitle,
-                modifier = Modifier.padding(horizontal = 14.dp, vertical = if (compact) 6.dp else 8.dp),
-                style = MaterialTheme.typography.labelMedium, color = MuralColors.Secondary,
-            )
+        if (practiceTargets.isEmpty()) {
+            Surface(color = MuralColors.Butter.copy(alpha = .58f), shape = CircleShape) {
+                Text(
+                    vm.selectedTheme?.title ?: vm.language.talkTitle,
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = if (compact) 6.dp else 8.dp),
+                    style = MaterialTheme.typography.labelMedium, color = MuralColors.Secondary,
+                )
+            }
+        } else {
+            Surface(
+                color = MuralColors.Butter.copy(alpha = .82f),
+                shape = CircleShape,
+                modifier = Modifier
+                    .clip(CircleShape)
+                    .testTag("talk-practice-targets-pill")
+                    .clickable(role = Role.Button) { showPracticeTargets = true },
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = if (compact) 6.dp else 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    MuralIcon(MuralSymbol.Flashcards, Modifier.size(14.dp), color = MuralColors.Ink)
+                    Text(
+                        "${vm.selectedTheme?.title ?: vm.activePracticePack?.title ?: vm.language.talkTitle} · ${usedTargetIds.size}/${practiceTargets.size}",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MuralColors.Ink,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false),
+                    )
+                    MuralIcon(MuralSymbol.ChevronDown, Modifier.size(14.dp), color = MuralColors.Secondary)
+                }
+            }
         }
         Spacer(Modifier.height(if (compactReading) 4.dp else if (compact) 8.dp else 24.dp - 16.dp * readingSpace))
         MuralOrb(
@@ -416,7 +456,163 @@ fun TalkScreen(
         error = vm.typedReplyError, completedSends = vm.typedRepliesSent, onOpen = { vm.clearTypedReplyError(); vm.noteTypingActivity() }, onTyping = vm::noteTypingActivity)
     if (lookup) WordLookupSheet(lookupWord, lookupSentence, vm.language.id, vm.lookupResult, vm.lookupError, vm.lookupLoading,
         onDismiss = { vm.clearLookup(); lookup = false; lookupWord = "" })
+    if (showPracticeTargets && practiceTargets.isNotEmpty()) {
+        PracticeTargetsSheet(
+            title = vm.selectedTheme?.title ?: vm.activePracticePack?.title ?: "Practice List",
+            targets = practiceTargets,
+            usedIds = usedTargetIds,
+            canSpeak = !vm.isRunning || !vm.isVoiceSession || vm.isMuted,
+            canClear = !vm.isRunning,
+            onClear = {
+                showPracticeTargets = false
+                vm.clearActivePracticePack()
+            },
+            onDismiss = { showPracticeTargets = false },
+        )
+    }
     transcript?.let { TranscriptDialog(vm, it, onDismiss = { transcript = null }) }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun PracticeTargetsSheet(
+    title: String,
+    targets: List<SentenceCard>,
+    usedIds: Set<String>,
+    canSpeak: Boolean,
+    canClear: Boolean,
+    onClear: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val tts = rememberLocalTtsSpeaker()
+    ModalBottomSheet(
+        onDismissRequest = { tts.stop(); onDismiss() },
+        containerColor = MuralColors.Cream,
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 22.dp)
+                .padding(bottom = 26.dp)
+                .testTag("practice-targets-sheet"),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Row(
+                Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        "${usedIds.size} OF ${targets.size} USED",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MuralColors.Secondary,
+                    )
+                    Text(
+                        title,
+                        style = MaterialTheme.typography.headlineMedium,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.semantics { heading() },
+                    )
+                }
+                SoftRoundButton(
+                    symbol = MuralSymbol.Close,
+                    description = stringResource(R.string.common_close),
+                    onClick = { tts.stop(); onDismiss() },
+                    diameter = 40.dp,
+                )
+            }
+            Text(
+                "Use these naturally in your conversation — Mural steers the scenario around them.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MuralColors.Secondary,
+            )
+            if (!canSpeak) {
+                Text(
+                    "Mute your microphone to listen to pronunciation during a call.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MuralColors.Secondary,
+                )
+            }
+            LazyColumn(
+                modifier = Modifier.fillMaxWidth().heightIn(max = 420.dp),
+                contentPadding = PaddingValues(vertical = 4.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                itemsIndexed(targets, key = { _, card -> card.id }) { index, card ->
+                    val used = card.id in usedIds
+                    Surface(
+                        modifier = Modifier.fillMaxWidth().testTag("practice-target-row-$index"),
+                        shape = RoundedCornerShape(18.dp),
+                        color = if (used) Color(0xFFE7F6EC) else MuralColors.Surface,
+                    ) {
+                        Row(
+                            Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(26.dp)
+                                    .background(
+                                        color = if (used) Color(0xFF1F6E3D) else MuralColors.SurfaceBright,
+                                        shape = CircleShape,
+                                    ),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                if (used) {
+                                    MuralIcon(MuralSymbol.Check, Modifier.size(14.dp), color = Color.White)
+                                } else {
+                                    Text(
+                                        "${index + 1}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MuralColors.Secondary,
+                                    )
+                                }
+                            }
+                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text(
+                                    card.backText,
+                                    style = MaterialTheme.typography.bodyMedium.copy(
+                                        fontWeight = FontWeight.SemiBold,
+                                        textDirection = TextDirection.Content,
+                                    ),
+                                    color = if (used) Color(0xFF14532D) else MuralColors.Ink,
+                                )
+                                if (card.frontText.isNotBlank() && !card.frontText.equals(card.backText, ignoreCase = true)) {
+                                    Text(
+                                        card.frontText,
+                                        style = MaterialTheme.typography.bodySmall.copy(
+                                            textDirection = TextDirection.Content,
+                                        ),
+                                        color = MuralColors.Secondary,
+                                    )
+                                }
+                            }
+                            SoftRoundButton(
+                                symbol = MuralSymbol.Speaker,
+                                description = "Pronounce ${card.backText}",
+                                onClick = { tts.speak(card.backText, 1.0f) },
+                                enabled = canSpeak,
+                                diameter = 36.dp,
+                                tint = if (used) Color.White else MuralColors.SurfaceBright,
+                            )
+                        }
+                    }
+                }
+            }
+            if (canClear) {
+                MuralTextButton(
+                    onClick = { tts.stop(); onClear() },
+                    modifier = Modifier.fillMaxWidth().testTag("clear-practice-pack"),
+                ) {
+                    Text("Clear practice list")
+                }
+            }
+        }
+    }
 }
 
 @Composable

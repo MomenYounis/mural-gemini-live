@@ -10,7 +10,7 @@ import org.junit.Test
 class GeminiLiveProtocolTest {
     @Test fun rawSetupUsesGenerationConfigAndVerbatimTranscription() {
         val setup = GeminiLiveProtocol.setup(GeminiLiveProtocol.Configuration(), "Practise English.")["setup"]!!.jsonObject
-        assertEquals("models/gemini-3.8-live", setup["model"]!!.jsonPrimitive.content)
+        assertEquals("models/gemini-4-live", setup["model"]!!.jsonPrimitive.content)
         assertEquals("AUDIO", setup["generationConfig"]!!.jsonObject["responseModalities"]!!.jsonArray.single().jsonPrimitive.content)
         assertEquals(1_024, setup["generationConfig"]!!.jsonObject["maxOutputTokens"]!!.jsonPrimitive.int)
         assertFalse(setup["generationConfig"]!!.jsonObject.containsKey("thinkingConfig"))
@@ -196,6 +196,27 @@ class GeminiLiveProtocolTest {
         val voiceName = customSetup["generationConfig"]!!.jsonObject["speechConfig"]!!.jsonObject["voiceConfig"]!!
             .jsonObject["prebuiltVoiceConfig"]!!.jsonObject["voiceName"]!!.jsonPrimitive.content
         assertEquals("Aoede", voiceName)
+    }
+
+    @Test fun liveModelsCatalogAndResolutionDefaultToGemini4AndAllowSwitchingTo38() {
+        assertEquals("gemini-4-live", GeminiLiveProtocol.DEFAULT_MODEL)
+        assertEquals(
+            listOf("gemini-4-live", "gemini-3.8-live"),
+            GeminiLiveProtocol.LIVE_MODELS.map { it.id },
+        )
+        assertEquals("gemini-4-live", GeminiLiveProtocol.resolveModel(null))
+        assertEquals("gemini-4-live", GeminiLiveProtocol.resolveModel(""))
+        assertEquals("gemini-3.8-live", GeminiLiveProtocol.resolveModel("gemini-3.8-live"))
+        assertEquals("gemini-3.8-live", GeminiLiveProtocol.resolveModel("  GEMINI-3.8-LIVE "))
+        assertEquals("gemini-4-live", GeminiLiveProtocol.resolveModel("invalid model!", "gemini-4-live"))
+        assertEquals("Gemini 4 Live", GeminiLiveProtocol.modelDisplayName("gemini-4-live"))
+        assertEquals("Gemini 3.8 Live", GeminiLiveProtocol.modelDisplayName("gemini-3.8-live"))
+
+        val legacySetup = GeminiLiveProtocol.setup(
+            GeminiLiveProtocol.Configuration(model = "gemini-3.8-live"),
+            "Practise English.",
+        )["setup"]!!.jsonObject
+        assertEquals("models/gemini-3.8-live", legacySetup["model"]!!.jsonPrimitive.content)
     }
 
     @Test fun automaticActivityDetectionAdaptsToAudioEnvironmentAndPushToTalk() {

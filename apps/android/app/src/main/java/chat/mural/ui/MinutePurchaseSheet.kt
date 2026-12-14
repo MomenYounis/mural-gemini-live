@@ -11,6 +11,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
@@ -54,18 +55,22 @@ fun MinutePurchaseSheet(
     val checking = state.busy || state.notice == MinutePurchaseNotice.VERIFYING
     val needsSignIn = !signedIn || state.notice == MinutePurchaseNotice.SIGN_IN_REQUIRED
     val canChoose = state.available && !checking && !state.purchaseInProgress && !accountBusy && !needsSignIn
+    val scrollState = rememberScrollState()
+    val preventSheetDismissOnScroll = remember { preventSheetDismissOnScrollConnection() }
     ModalBottomSheet(onDismissRequest = onDismiss, containerColor = MuralColors.Cream,
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
         Box(Modifier.fillMaxWidth().fillMaxHeight(.90f).testTag("minute-purchase-sheet")) {
             SoftAnimatedBackground(Modifier.matchParentSize())
-            Column(Modifier.fillMaxSize()) {
-                Row(Modifier.fillMaxWidth().padding(start = 24.dp, end = 12.dp, bottom = 4.dp),
+            Column(Modifier.fillMaxSize().nestedScroll(preventSheetDismissOnScroll)) {
+                Row(Modifier.fillMaxWidth()
+                    .forwardVerticalDragToScroll(scrollState)
+                    .padding(start = 24.dp, end = 12.dp, bottom = 4.dp),
                     horizontalArrangement = Arrangement.End, verticalAlignment = Alignment.CenterVertically) {
                     MuralTextButton(onDismiss, Modifier.testTag("minute-purchase-close")) {
                         Text(stringResource(R.string.settings_done), color = MuralColors.Secondary)
                     }
                 }
-                Column(Modifier.fillMaxWidth().weight(1f).verticalScroll(rememberScrollState())
+                Column(Modifier.fillMaxWidth().weight(1f).verticalScroll(scrollState)
                     .padding(horizontal = 24.dp).padding(bottom = 24.dp), horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(16.dp)) {
                     Row(Modifier.widthIn(max = 520.dp).fillMaxWidth(),
@@ -130,7 +135,13 @@ fun MinutePurchaseSheet(
                     }
                 }
                 selectedPack?.let { pack ->
-                    Column(Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Column(
+                        Modifier
+                            .fillMaxWidth()
+                            .forwardVerticalDragToScroll(scrollState)
+                            .padding(horizontal = 24.dp, vertical = 12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
                         val decreaseLabel = stringResource(R.string.minute_quantity_decrease)
                         val increaseLabel = stringResource(R.string.minute_quantity_increase)
                         if (maximumQuantity > 1) Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {

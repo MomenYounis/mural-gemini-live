@@ -18,7 +18,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 
 enum class MuralSymbol { Flashcards, Wave, Themes, Words, Settings, Mic, MicOff, Captions, Transcript, End,
-    Keyboard, Sparkles, ArrowUp, ChevronDown, Back, Search, Close, Check, Leaf, ChevronRight, Coffee, Globe, Sun, Food, Music, Speaker, Trash }
+    Keyboard, Sparkles, ArrowUp, ChevronDown, Back, Search, Close, Check, Leaf, ChevronRight, Coffee, Globe, Sun, Food, Music, Speaker, Trash, Upload }
 
 /** Original, consistently weighted artwork; no platform-dependent text glyphs. */
 @Composable
@@ -113,6 +113,11 @@ fun MuralIcon(symbol: MuralSymbol, modifier: Modifier = Modifier, color: Color =
                     }
                     line(10f, 10f, 10f, 16.5f)
                     line(14f, 10f, 14f, 16.5f)
+                }
+                MuralSymbol.Upload -> {
+                    line(12f, 15f, 12f, 4f)
+                    path { moveTo(8f, 8f); lineTo(12f, 4f); lineTo(16f, 8f) }
+                    path { moveTo(4f, 15f); lineTo(4f, 19f); lineTo(20f, 19f); lineTo(20f, 15f) }
                 }
             }
         }

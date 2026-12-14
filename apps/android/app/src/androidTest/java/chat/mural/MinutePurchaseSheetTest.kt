@@ -179,4 +179,154 @@ class MinutePurchaseSheetTest {
         compose.onNodeWithTag("minute-purchase-refresh").performScrollTo().performClick()
         compose.runOnIdle { assertEquals(1, refreshed) }
     }
+    @Test fun scrollingBackUpPastTopDoesNotDismissMinutePurchaseSheet() {
+        var dismissed = false
+        val packs = (1..6).map { i -> MinutePack("pack-$i", i * 30, "$${i * 5}.00") }
+        compose.setContent { MuralTheme {
+            MinutePurchaseSheet(
+                state = ready.copy(packs = packs),
+                signedIn = true,
+                onBuy = {},
+                onSignIn = {},
+                onRefresh = {},
+                onDismiss = { dismissed = true },
+            )
+        } }
+        val sheet = compose.onNodeWithTag("minute-purchase-sheet")
+        sheet.assertIsDisplayed()
+        repeat(2) {
+            sheet.performTouchInput { swipeUp() }
+            compose.waitForIdle()
+        }
+        repeat(3) {
+            sheet.performTouchInput { swipeDown(durationMillis = 80L) }
+            compose.waitForIdle()
+        }
+        sheet.assertIsDisplayed()
+        compose.runOnIdle { assertFalse(dismissed) }
+    }
+    @Test fun swipingDownFromStickyFooterWhileScrolledDownDoesNotDismissMinutePurchaseSheet() {
+        var dismissed = false
+        val purchases = mutableListOf<Pair<String, Int>>()
+        val packs = (1..6).map { i -> MinutePack("pack-$i", i * 30, "$${i * 5}.00") }
+        compose.setContent { MuralTheme {
+            MinutePurchaseSheet(
+                state = ready.copy(channel = PurchaseChannel.STRIPE, maximumQuantity = 5, packs = packs),
+                signedIn = true,
+                onBuy = {},
+                onSignIn = {},
+                onRefresh = {},
+                onDismiss = { dismissed = true },
+                onBuyQuantity = { sku, qty -> purchases += sku to qty },
+            )
+        } }
+        val sheet = compose.onNodeWithTag("minute-purchase-sheet")
+        val title = compose.onNodeWithText(
+            InstrumentationRegistry.getInstrumentation().targetContext.getString(R.string.minute_purchases_title),
+        )
+        sheet.assertIsDisplayed()
+        title.assertIsDisplayed()
+        // Only the middle body container should advertise scroll semantics (not sticky header/footer).
+        assertEquals(1, compose.onAllNodes(hasScrollAction()).fetchSemanticsNodes().size)
+        repeat(3) {
+            sheet.performTouchInput { swipeUp() }
+            compose.waitForIdle()
+        }
+        title.assertIsNotDisplayed()
+        // Downward swipes starting on the sticky footer controls, summary text, primary button,
+        // and top close button must scroll back up / keep the sheet open without dismissing.
+        compose.onNodeWithTag("minute-quantity-increase").performTouchInput {
+            swipe(
+                start = center,
+                end = androidx.compose.ui.geometry.Offset(centerX, centerY + 600f),
+                durationMillis = 120L,
+            )
+        }
+        compose.waitForIdle()
+        sheet.assertIsDisplayed()
+        repeat(3) {
+            compose.onNodeWithTag("minute-purchase-total").performTouchInput {
+                swipe(
+                    start = center,
+                    end = androidx.compose.ui.geometry.Offset(centerX, centerY + 600f),
+                    durationMillis = 120L,
+                )
+            }
+            compose.waitForIdle()
+            sheet.assertIsDisplayed()
+        }
+        compose.onNodeWithTag("minute-purchase-continue").performTouchInput {
+            swipe(
+                start = androidx.compose.ui.geometry.Offset(centerX, top + 4f),
+                end = androidx.compose.ui.geometry.Offset(centerX, top + 600f),
+                durationMillis = 120L,
+            )
+        }
+        compose.waitForIdle()
+        compose.onNodeWithTag("minute-purchase-close").performTouchInput {
+            swipe(
+                start = center,
+                end = androidx.compose.ui.geometry.Offset(centerX, centerY + 600f),
+                durationMillis = 120L,
+            )
+        }
+        compose.waitForIdle()
+        sheet.assertIsDisplayed()
+        title.assertIsDisplayed()
+        compose.runOnIdle {
+            assertFalse(dismissed)
+            assertTrue(purchases.isEmpty())
+        }
+        // Tapping the sticky footer button must still work normally after swiping.
+        compose.onNodeWithTag("minute-purchase-continue").performClick()
+        compose.runOnIdle {
+            assertFalse(dismissed)
+            assertEquals(listOf("pack-1" to 1), purchases)
+        }
+    }
+    @Test fun disabledStickyFooterSlowDragKeepsMinutePurchaseSheetOpenAndDragHandleDismisses() {
+        var dismissed = false
+        val packs = (1..6).map { i -> MinutePack("pack-$i", i * 30, "$${i * 5}.00") }
+        compose.setContent { MuralTheme {
+            MinutePurchaseSheet(
+                state = ready.copy(channel = PurchaseChannel.STRIPE, maximumQuantity = 5, packs = packs),
+                signedIn = false,
+                onBuy = {},
+                onSignIn = {},
+                onRefresh = {},
+                onDismiss = { dismissed = true },
+                onBuyQuantity = { _, _ -> },
+            )
+        } }
+        val sheet = compose.onNodeWithTag("minute-purchase-sheet")
+        sheet.assertIsDisplayed()
+        repeat(2) {
+            sheet.performTouchInput { swipeUp() }
+            compose.waitForIdle()
+        }
+        compose.onNodeWithTag("minute-purchase-continue").performTouchInput {
+            down(androidx.compose.ui.geometry.Offset(centerX, top + 4f))
+            moveTo(androidx.compose.ui.geometry.Offset(centerX, top + 500f), delayMillis = 350L)
+            up()
+        }
+        compose.waitForIdle()
+        compose.onNodeWithTag("minute-purchase-total").performTouchInput {
+            down(center)
+            moveTo(androidx.compose.ui.geometry.Offset(centerX + 80f, centerY), delayMillis = 80L)
+            moveTo(androidx.compose.ui.geometry.Offset(centerX + 80f, centerY + 500f), delayMillis = 150L)
+            up()
+        }
+        compose.waitForIdle()
+        sheet.assertIsDisplayed()
+        compose.runOnIdle { assertFalse(dismissed) }
+        compose.onNodeWithContentDescription("Drag handle").performTouchInput {
+            swipe(
+                start = center,
+                end = androidx.compose.ui.geometry.Offset(centerX, centerY + 1200f),
+                durationMillis = 150L,
+            )
+        }
+        compose.waitForIdle()
+        compose.runOnIdle { assertTrue(dismissed) }
+    }
 }

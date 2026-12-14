@@ -113,6 +113,7 @@ internal class GeminiLiveTransport private constructor(
             instructions = request.instructions,
             history = request.history,
             language = request.language,
+            model = request.model,
             voice = request.voice,
             captureUserTurnAudio = request.captureUserTurnAudio,
             audioEnvironment = request.audioEnvironment,
@@ -126,6 +127,7 @@ internal class GeminiLiveTransport private constructor(
         instructions: String,
         history: JsonArray = JsonArray(emptyList()),
         language: String? = null,
+        model: String? = null,
         voice: String? = null,
         captureUserTurnAudio: Boolean = false,
         audioEnvironment: AudioEnvironment = configuration.audioEnvironment,
@@ -133,7 +135,7 @@ internal class GeminiLiveTransport private constructor(
     ) = withContext(control) {
         retire()
         val resolvedConfig = GeminiLiveProtocol.Configuration(
-            model = configuration.model,
+            model = GeminiLiveProtocol.resolveModel(model, configuration.model),
             voice = GeminiLiveProtocol.resolveVoice(voice, configuration.voice),
             audioEnvironment = audioEnvironment,
             pushToTalkEnabled = pushToTalkEnabled,

@@ -13,10 +13,34 @@ internal object GeminiLiveProtocol {
     const val MAX_OUTPUT_TOKENS = 1_024
     const val TOOL_NAME = "mural_teaching_help"
     const val LEARNING_PHRASES_TOOL_NAME = "get_learning_phrases"
-    const val DEFAULT_MODEL = "gemini-3.8-live"
+    const val DEFAULT_MODEL = "gemini-4-live"
+    const val FALLBACK_MODEL = "gemini-3.8-live"
     const val DEFAULT_VOICE = "Kore"
     const val ENDPOINT = "https://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
     private val json = Json { ignoreUnknownKeys = true }
+
+    data class LiveModelOption(val id: String, val shortName: String, val description: String) {
+        val label: String get() = "$shortName · $description"
+    }
+
+    val LIVE_MODELS: List<LiveModelOption> = listOf(
+        LiveModelOption(DEFAULT_MODEL, "Gemini 4 Live", "Fastest (Default)"),
+        LiveModelOption(FALLBACK_MODEL, "Gemini 3.8 Live", "Previous stable"),
+    )
+
+    fun resolveModel(selected: String?, defaultModel: String = DEFAULT_MODEL): String {
+        val cleanSelected = selected?.trim().orEmpty()
+        LIVE_MODELS.firstOrNull { it.id.equals(cleanSelected, ignoreCase = true) }?.let { return it.id }
+        if (cleanSelected.matches(Regex("gemini-[a-z0-9.-]{1,80}"))) return cleanSelected
+        val cleanDefault = defaultModel.trim()
+        LIVE_MODELS.firstOrNull { it.id.equals(cleanDefault, ignoreCase = true) }?.let { return it.id }
+        if (cleanDefault.matches(Regex("gemini-[a-z0-9.-]{1,80}"))) return cleanDefault
+        return DEFAULT_MODEL
+    }
+
+    fun modelDisplayName(modelId: String): String =
+        LIVE_MODELS.firstOrNull { it.id.equals(modelId.trim(), ignoreCase = true) }?.shortName
+            ?: modelId.trim().ifBlank { DEFAULT_MODEL }
 
     data class VoiceOption(val name: String, val personality: String) {
         val label: String get() = "$name · $personality"

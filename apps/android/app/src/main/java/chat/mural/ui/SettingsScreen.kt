@@ -49,6 +49,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.LocalView
@@ -116,8 +117,15 @@ fun SettingsScreen(vm: MuralViewModel, onExport: () -> Unit, onImport: () -> Uni
     var switchTicket by remember { mutableIntStateOf(0) }
     val scope = rememberCoroutineScope()
     val listState = rememberLazyListState()
+    var previousPage by rememberSaveable { mutableStateOf(page) }
     androidx.compose.runtime.LaunchedEffect(focusAdvanced) {
         if (focusAdvanced) listState.scrollToItem(5)
+    }
+    androidx.compose.runtime.LaunchedEffect(page) {
+        if (page != previousPage) {
+            previousPage = page
+            listState.scrollToItem(0)
+        }
     }
     var reminderPermissionDenied by rememberSaveable { mutableStateOf(false) }
     val reminderPermissionLauncher = rememberLauncherForActivityResult(
@@ -160,7 +168,8 @@ fun SettingsScreen(vm: MuralViewModel, onExport: () -> Unit, onImport: () -> Uni
         }
     }
 
-    Column(Modifier.fillMaxSize()) {
+    val preventSheetDismissOnScroll = remember { preventSheetDismissOnScrollConnection() }
+    Column(Modifier.fillMaxSize().nestedScroll(preventSheetDismissOnScroll)) {
         val title = when (page) {
             "memory" -> "Memory & ${vm.language.name} Level"
             "data" -> stringResource(R.string.settings_learning_data)
@@ -168,9 +177,13 @@ fun SettingsScreen(vm: MuralViewModel, onExport: () -> Unit, onImport: () -> Uni
             "about" -> stringResource(R.string.settings_about)
             else -> stringResource(R.string.settings_navigation_title)
         }
-        SettingsSheetHeader(title, onDismiss = { if (page == "main") onDismiss() else page = "main" },
-            actionLabel = if (page == "main") R.string.settings_done else R.string.settings_back)
-        LazyColumn(Modifier.weight(1f).testTag("settings-screen"), state = listState,
+        SettingsSheetHeader(
+            title = title,
+            onDismiss = { if (page == "main") onDismiss() else page = "main" },
+            actionLabel = if (page == "main") R.string.settings_done else R.string.settings_back,
+            scrollState = listState,
+        )
+        LazyColumn(Modifier.weight(1f).fillMaxWidth().testTag("settings-screen"), state = listState,
             contentPadding = PaddingValues(start = 20.dp, end = 20.dp, bottom = 28.dp),
             verticalArrangement = Arrangement.spacedBy(22.dp)) {
             when (page) {
@@ -231,6 +244,21 @@ fun SettingsScreen(vm: MuralViewModel, onExport: () -> Unit, onImport: () -> Uni
                             SettingsChoiceRow(stringResource(R.string.settings_conversation_limit), stringResource(R.string.settings_limit_minutes, prefs.sessionMinutes),
                                 prefs.sessionMinutes.toString(), limits.map { it.toString() to stringResource(R.string.settings_limit_minutes, it) },
                                 "settings-conversation-limit", !vm.isRunning) { vm.updatePreferences(prefs.copy(sessionMinutes = it.toInt())) }
+                            SettingsDivider()
+                            val liveModelOptions = remember(vm.activeGeminiLiveModel) {
+                                val base = GeminiLiveProtocol.LIVE_MODELS.map { it.id to it.label }
+                                if (base.any { it.first == vm.activeGeminiLiveModel }) base
+                                else listOf(vm.activeGeminiLiveModel to vm.activeGeminiLiveModel) + base
+                            }
+                            SettingsChoiceRow(
+                                title = "Voice Model",
+                                value = vm.activeGeminiLiveModelLabel,
+                                selected = vm.activeGeminiLiveModel,
+                                options = liveModelOptions,
+                                tag = "settings-gemini-live-model",
+                                enabled = !vm.isRunning,
+                                onSelect = vm::selectGeminiLiveModel,
+                            )
                             SettingsDivider()
                             SettingsChoiceRow(
                                 title = "AI Voice",
@@ -1193,11 +1221,13 @@ private fun issueLabel(kind: ProviderFailureKind, context: android.content.Conte
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun SettingsHistorySheet(vm: MuralViewModel, onDismiss: () -> Unit, onSelect: (SessionRecord) -> Unit, onDelete: (SessionRecord) -> Unit) {
+    val listState = rememberLazyListState()
+    val preventSheetDismissOnScroll = remember { preventSheetDismissOnScrollConnection() }
     ModalBottomSheet(onDismissRequest = onDismiss, containerColor = MuralColors.Cream,
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
-        Column(Modifier.fillMaxHeight(.9f)) {
-            SettingsSheetHeader(stringResource(R.string.history_section_title), onDismiss)
-            LazyColumn(Modifier.weight(1f).testTag("settings-history-list"), contentPadding = PaddingValues(horizontal = 20.dp, vertical = 8.dp),
+        Column(Modifier.fillMaxHeight(.9f).nestedScroll(preventSheetDismissOnScroll)) {
+            SettingsSheetHeader(stringResource(R.string.history_section_title), onDismiss, scrollState = listState)
+            LazyColumn(Modifier.weight(1f).fillMaxWidth().testTag("settings-history-list"), state = listState, contentPadding = PaddingValues(horizontal = 20.dp, vertical = 8.dp),
                 verticalArrangement = Arrangement.spacedBy(14.dp)) {
                 if (vm.archive.sessions.isEmpty()) item {
                     Text(stringResource(R.string.history_empty), style = MaterialTheme.typography.bodyLarge, color = MuralColors.Secondary,

@@ -644,6 +644,32 @@ class GeminiLiveTransportTest {
         h.stop()
     }
 
+    @Test fun connectUsesSelectedModelOverrideOrFallsBackToDefaultGemini4Live() = runTest {
+        val defaultHarness = Harness(this)
+        defaultHarness.ready()
+        val defaultSetup = Json.parseToJsonElement(defaultHarness.socket.sent.first()).jsonObject["setup"]!!.jsonObject
+        assertEquals("models/gemini-4-live", defaultSetup["model"]!!.jsonPrimitive.content)
+        defaultHarness.stop()
+
+        val overrideHarness = Harness(this)
+        val connecting = async {
+            overrideHarness.transport.connect(
+                readCredential = { overrideHarness.key },
+                instructions = "Policy",
+                model = "gemini-3.8-live",
+            )
+        }
+        runCurrent()
+        overrideHarness.socket.open()
+        runCurrent()
+        overrideHarness.socket.receive(SETUP)
+        runCurrent()
+        connecting.await()
+        val overrideSetup = Json.parseToJsonElement(overrideHarness.socket.sent.first()).jsonObject["setup"]!!.jsonObject
+        assertEquals("models/gemini-3.8-live", overrideSetup["model"]!!.jsonPrimitive.content)
+        overrideHarness.stop()
+    }
+
     private fun constantPcm16(sampleValue: Short, sampleCount: Int = 320): ByteArray {
         val bytes = ByteArray(sampleCount * 2)
         val lo = (sampleValue.toInt() and 0xFF).toByte()

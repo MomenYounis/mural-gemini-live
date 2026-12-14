@@ -28,6 +28,7 @@ data class StudyReminderConfig(
 
 @Serializable
 data class LearningSettings(
+    val geminiLiveModel: String = "",
     val geminiVoice: String = "",
     val coachStyle: CoachStyle = CoachStyle.BALANCED,
     val audioEnvironment: AudioEnvironment = AudioEnvironment.QUIET,
@@ -38,6 +39,7 @@ data class LearningSettings(
     val reminder: StudyReminderConfig = StudyReminderConfig(),
 ) {
     fun sanitized(): LearningSettings = copy(
+        geminiLiveModel = geminiLiveModel.trim().take(80),
         geminiVoice = geminiVoice.trim().take(40),
         dailyGoal = DailyGoalConfig(
             targetSpeakingMinutes = dailyGoal.targetSpeakingMinutes.coerceIn(1, 120),

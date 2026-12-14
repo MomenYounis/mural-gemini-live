@@ -325,6 +325,60 @@ class TeachingPolicyUpgradeTest {
         val refreshSchema = TeachingPolicy.suggestedTopicsRefreshSchema()
         assertStrictSchema(refreshSchema)
         assertEquals(setOf("suggested_topics"), refreshSchema["properties"]!!.jsonObject.keys)
+
+        val enrichmentSchema = TeachingPolicy.importedCardsEnrichmentSchema()
+        assertStrictSchema(enrichmentSchema)
+        assertEquals(setOf("items"), enrichmentSchema["properties"]!!.jsonObject.keys)
+    }
+
+    @Test
+    fun filePracticeVoiceAndGreetingIncludeTargetsWithinStrictByteAndLengthBounds() {
+        val english = LanguageRegistry.get("en")!!
+        val learner = LearnerState(challenge = 2, observationCount = 0, nextGoal = "", capabilities = emptyList(), words = emptyList())
+        val longTargets = (1..20).map { idx ->
+            SentenceCard(
+                id = "file-$idx",
+                topic = "System Design",
+                languageID = "en",
+                frontText = "معنى الجملة رقم $idx بالعربي بشكل واضح ومختصر",
+                backText = "Target engineering sentence number $idx discussing distributed systems, throughput, and latency trade-offs cleanly.",
+                explanation = "",
+                userOriginalMistake = "",
+            )
+        }
+        val richMemory = LearnerMemory(
+            profileFacts = (1..10).map { "Profile fact number $it about software engineering work" },
+            interestsAndGoals = (1..10).map { "Learning goal number $it for technical interviews" },
+            manualLevelOverride = "B2",
+            speakingGuidance = "Keep responses concise and natural.",
+        )
+        val fileTheme = Sm2Calculator.buildFilePracticeTheme("System Design", longTargets.size)
+
+        val voicePrompt = TeachingPolicy.voice(
+            language = english,
+            learner = learner,
+            theme = fileTheme,
+            interests = "",
+            meaningLanguage = "Arabic",
+            dueSentenceCards = longTargets,
+            learningTopics = listOf("System Design"),
+            memory = richMemory,
+        )
+        assertTrue(voicePrompt.contains("Focused file-practice target words & sentences for \"System Design\""))
+        assertTrue(voicePrompt.contains("Scenario-based file practice policy:"))
+        assertTrue(voicePrompt.contains("Target engineering sentence number 1"))
+        assertTrue(voicePrompt.toByteArray(Charsets.UTF_8).size < 12_000)
+
+        val greetingPrompt = TeachingPolicy.greeting(
+            language = english,
+            theme = fileTheme,
+            continuing = false,
+            memory = richMemory,
+            targetPhrases = longTargets,
+        )
+        assertTrue(greetingPrompt.length <= 950)
+        assertTrue(greetingPrompt.contains("System Design"))
+        assertTrue(greetingPrompt.contains("Never mention files, lists, flashcards, drills, or tests."))
     }
 
     private fun assertStrictSchema(schema: JsonObject) {

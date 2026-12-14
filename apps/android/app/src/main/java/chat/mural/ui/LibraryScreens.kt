@@ -1,6 +1,7 @@
 package chat.mural.ui
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -12,6 +13,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -34,11 +36,14 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -72,6 +77,8 @@ import chat.mural.core.AIVendor
 import chat.mural.core.ConversationTheme
 import chat.mural.core.LearningProgressSummary
 import chat.mural.core.NaturalUpgrade
+import chat.mural.core.ParsedPracticeFile
+import chat.mural.core.PracticeFileItem
 import chat.mural.core.PracticedPhrase
 import chat.mural.core.ReviewRating
 import chat.mural.core.SentenceCard
@@ -88,7 +95,12 @@ import java.time.format.DateTimeFormatter
 import java.util.Locale
 
 @Composable
-fun TopicsScreen(vm: MuralViewModel, onChoose: () -> Unit, onCurrentTopic: (String) -> Unit) {
+fun TopicsScreen(
+    vm: MuralViewModel,
+    onChoose: () -> Unit,
+    onCurrentTopic: (String) -> Unit,
+    onImportPracticeFile: () -> Unit = {},
+) {
     var search by rememberSaveable { mutableStateOf("") }
     var category by rememberSaveable { mutableStateOf("All") }
     var current by rememberSaveable { mutableStateOf(false) }
@@ -126,6 +138,33 @@ fun TopicsScreen(vm: MuralViewModel, onChoose: () -> Unit, onCurrentTopic: (Stri
                     MuralIcon(MuralSymbol.Wave)
                     Text(stringResource(R.string.topics_just_talk), style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
                     MuralIcon(MuralSymbol.ChevronRight, Modifier.size(19.dp))
+                }
+            }
+        }
+        item(span = { GridItemSpan(maxLineSpan) }) {
+            Surface(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("topics-import-practice-file")
+                    .clickable(enabled = !vm.isRunning, role = Role.Button, onClick = onImportPracticeFile),
+                shape = RoundedCornerShape(26.dp),
+                color = MuralColors.Butter.copy(alpha = .78f),
+            ) {
+                Row(
+                    Modifier.padding(horizontal = 22.dp, vertical = 18.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    MuralIcon(MuralSymbol.Upload, color = MuralColors.Ink)
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text("Practice from a file (.txt, .md)", style = MaterialTheme.typography.titleMedium)
+                        Text(
+                            "Upload words & sentences to weave into a live conversation",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MuralColors.Secondary,
+                        )
+                    }
+                    MuralIcon(MuralSymbol.ChevronRight, Modifier.size(19.dp), color = MuralColors.Secondary)
                 }
             }
         }
@@ -383,6 +422,7 @@ internal fun filterSessionReports(reports: List<SessionReport>, query: String): 
 fun WordsScreen(
     vm: MuralViewModel,
     onPracticeDeck: (TopicDeck) -> Unit = {},
+    onImportPracticeFile: () -> Unit = {},
     selectedSection: WordsSection? = null,
     onSelectSection: ((WordsSection) -> Unit)? = null,
 ) {
@@ -426,6 +466,14 @@ fun WordsScreen(
                         style = MaterialTheme.typography.headlineLarge,
                         modifier = Modifier.weight(1f).semantics { heading() },
                     )
+                    SoftRoundButton(
+                        MuralSymbol.Upload,
+                        "Import .txt or .md practice file",
+                        onClick = onImportPracticeFile,
+                        enabled = !vm.isRunning,
+                        modifier = Modifier.testTag("words-import-practice-file"),
+                    )
+                    Spacer(Modifier.width(8.dp))
                     SoftRoundButton(
                         MuralSymbol.Flashcards,
                         stringResource(R.string.flashcards_open),
@@ -573,6 +621,22 @@ fun WordsScreen(
                                     },
                                     color = MuralColors.Secondary,
                                 )
+                                if (search.isBlank()) {
+                                    Button(
+                                        onClick = onImportPracticeFile,
+                                        enabled = !vm.isRunning,
+                                        colors = ButtonDefaults.buttonColors(
+                                            containerColor = MuralColors.Orange,
+                                            contentColor = MuralColors.Ink,
+                                        ),
+                                        shape = CircleShape,
+                                        modifier = Modifier.testTag("words-empty-import-practice-file"),
+                                    ) {
+                                        MuralIcon(MuralSymbol.Upload, Modifier.size(16.dp), color = MuralColors.Ink)
+                                        Spacer(Modifier.width(8.dp))
+                                        Text("Import .txt / .md File")
+                                    }
+                                }
                             }
                         }
                     }
@@ -1383,13 +1447,15 @@ internal fun SentenceFlashcardsDialog(
                                         Text("Show Answer")
                                     }
                                 } else {
+                                    val hasMeaningPrompt = currentCard.frontText.isNotBlank() &&
+                                        !currentCard.frontText.equals(currentCard.backText, ignoreCase = true)
                                     Text(
-                                        "ARABIC PROMPT",
+                                        if (hasMeaningPrompt) "ARABIC PROMPT" else "PRACTICE TARGET",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MuralColors.Secondary,
                                     )
                                     Text(
-                                        currentCard.frontText,
+                                        if (hasMeaningPrompt) currentCard.frontText else currentCard.backText,
                                         style = MaterialTheme.typography.headlineMedium.copy(
                                             textDirection = TextDirection.Content,
                                         ),
@@ -1398,7 +1464,11 @@ internal fun SentenceFlashcardsDialog(
                                     )
                                     Spacer(Modifier.height(8.dp))
                                     Text(
-                                        "Say or think of the natural target sentence, then tap to flip.",
+                                        if (hasMeaningPrompt) {
+                                            "Say or think of the natural target sentence, then tap to flip."
+                                        } else {
+                                            "Pronounce this aloud and build a natural sentence with it, then tap to flip."
+                                        },
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MuralColors.Secondary,
                                         textAlign = TextAlign.Center,
@@ -1407,12 +1477,12 @@ internal fun SentenceFlashcardsDialog(
                                         onClick = { revealed = true },
                                         modifier = Modifier.testTag("flip-sentence-card"),
                                     ) {
-                                        Text("Show English Correction")
+                                        Text(if (hasMeaningPrompt) "Show English Correction" else "Flip Card")
                                     }
                                 }
                             } else {
                                 Text(
-                                    "CORRECT TARGET SENTENCE",
+                                    if (currentCard.userOriginalMistake.isNotBlank()) "CORRECT TARGET SENTENCE" else "TARGET PHRASE",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = Color(0xFF1F6E3D),
                                 )
@@ -1482,37 +1552,43 @@ internal fun SentenceFlashcardsDialog(
                                     }
                                 }
 
-                                Surface(
-                                    Modifier.fillMaxWidth(),
-                                    shape = RoundedCornerShape(16.dp),
-                                    color = MuralColors.SurfaceBright,
-                                ) {
-                                    Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                        Text(
-                                            "WHY THIS FIX WORKS",
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = MuralColors.Secondary,
-                                        )
-                                        Text(
-                                            currentCard.explanation,
-                                            style = MaterialTheme.typography.bodyMedium.copy(
-                                                textDirection = TextDirection.Content,
-                                            ),
-                                            color = MuralColors.Ink,
-                                            modifier = Modifier.fillMaxWidth().testTag("sentence-card-explanation"),
-                                        )
+                                if (currentCard.explanation.isNotBlank()) {
+                                    Surface(
+                                        Modifier.fillMaxWidth(),
+                                        shape = RoundedCornerShape(16.dp),
+                                        color = MuralColors.SurfaceBright,
+                                    ) {
+                                        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                            Text(
+                                                "WHY THIS FIX WORKS",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MuralColors.Secondary,
+                                            )
+                                            Text(
+                                                currentCard.explanation,
+                                                style = MaterialTheme.typography.bodyMedium.copy(
+                                                    textDirection = TextDirection.Content,
+                                                ),
+                                                color = MuralColors.Ink,
+                                                modifier = Modifier.fillMaxWidth().testTag("sentence-card-explanation"),
+                                            )
+                                        }
                                     }
                                 }
 
-                                Text(
-                                    currentCard.frontText,
-                                    style = MaterialTheme.typography.bodyMedium.copy(
-                                        textDirection = TextDirection.Content,
-                                    ),
-                                    color = MuralColors.Secondary,
-                                    textAlign = TextAlign.Center,
-                                    modifier = Modifier.fillMaxWidth(),
-                                )
+                                if (currentCard.frontText.isNotBlank() &&
+                                    !currentCard.frontText.equals(currentCard.backText, ignoreCase = true)
+                                ) {
+                                    Text(
+                                        currentCard.frontText,
+                                        style = MaterialTheme.typography.bodyMedium.copy(
+                                            textDirection = TextDirection.Content,
+                                        ),
+                                        color = MuralColors.Secondary,
+                                        textAlign = TextAlign.Center,
+                                        modifier = Modifier.fillMaxWidth(),
+                                    )
+                                }
                             }
                         }
                     }
@@ -2264,4 +2340,234 @@ private fun themeSymbol(id: String) = when (id) {
     "books" -> MuralSymbol.Words
     "today", "travel", "travelstories" -> MuralSymbol.Globe
     else -> MuralSymbol.Sparkles
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun FilePracticeImportSheet(
+    parsed: ParsedPracticeFile,
+    languageName: String,
+    onRemoveItem: (String) -> Unit,
+    onStartCall: (String, Boolean) -> Unit,
+    onPrepareWithoutCall: (String, Boolean) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var title by rememberSaveable { mutableStateOf(parsed.suggestedTitle) }
+    var saveAsDeck by rememberSaveable { mutableStateOf(true) }
+    val sentenceCount = parsed.items.count { it.isSentence }
+    val wordCount = parsed.items.size - sentenceCount
+    val resolvedTitle = title.trim().ifEmpty { parsed.suggestedTitle }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        containerColor = MuralColors.Cream,
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .imePadding()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 22.dp)
+                .padding(bottom = 26.dp)
+                .testTag("file-practice-import-sheet"),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
+            Row(
+                Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        "FILE CONTEXT · ${languageName.uppercase()}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MuralColors.Secondary,
+                    )
+                    Text(
+                        "Practice from File",
+                        style = MaterialTheme.typography.headlineMedium,
+                        modifier = Modifier.semantics { heading() },
+                    )
+                }
+                SoftRoundButton(
+                    symbol = MuralSymbol.Close,
+                    description = stringResource(R.string.common_close),
+                    onClick = onDismiss,
+                    diameter = 40.dp,
+                )
+            }
+
+            MuralTextField(
+                value = title,
+                onValueChange = { title = it.take(48) },
+                modifier = Modifier.fillMaxWidth().testTag("file-practice-title-input"),
+                singleLine = true,
+                label = { Text("Conversation topic or scenario") },
+            )
+
+            Row(
+                Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Surface(shape = CircleShape, color = MuralColors.Butter) {
+                    Text(
+                        "${parsed.items.size} items · $wordCount words · $sentenceCount sentences",
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MuralColors.Ink,
+                    )
+                }
+            }
+            if (parsed.truncatedCount > 0) {
+                Text(
+                    "Showing the first ${parsed.items.size} unique entries (${parsed.truncatedCount} extra skipped).",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MuralColors.Secondary,
+                )
+            }
+
+            Column(
+                Modifier.fillMaxWidth().selectableGroup(),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                PracticeImportModeOption(
+                    selected = saveAsDeck,
+                    title = "Save as Topic Deck & Practice",
+                    subtitle = "Save in Words with SM-2 spaced repetition and practice in calls anytime",
+                    tag = "file-practice-mode-deck",
+                    onClick = { saveAsDeck = true },
+                )
+                PracticeImportModeOption(
+                    selected = !saveAsDeck,
+                    title = "Temporary Conversation Only",
+                    subtitle = "Use as context for this conversation without adding cards to Words",
+                    tag = "file-practice-mode-temp",
+                    onClick = { saveAsDeck = false },
+                )
+            }
+
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(20.dp),
+                color = MuralColors.Surface,
+            ) {
+                LazyColumn(
+                    modifier = Modifier.fillMaxWidth().heightIn(max = 200.dp),
+                    contentPadding = PaddingValues(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    items(parsed.items, key = { it.id }) { item: PracticeFileItem ->
+                        Surface(
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(14.dp),
+                            color = MuralColors.SurfaceBright,
+                        ) {
+                            Row(
+                                Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    Text(
+                                        item.targetText,
+                                        style = MaterialTheme.typography.bodyMedium.copy(
+                                            fontWeight = FontWeight.Medium,
+                                            textDirection = TextDirection.Content,
+                                        ),
+                                        color = MuralColors.Ink,
+                                    )
+                                    if (item.meaningText.isNotBlank()) {
+                                        Text(
+                                            item.meaningText,
+                                            style = MaterialTheme.typography.bodySmall.copy(
+                                                textDirection = TextDirection.Content,
+                                            ),
+                                            color = MuralColors.Secondary,
+                                        )
+                                    }
+                                }
+                                SoftRoundButton(
+                                    symbol = MuralSymbol.Close,
+                                    description = "Remove ${item.targetText}",
+                                    onClick = { onRemoveItem(item.id) },
+                                    diameter = 30.dp,
+                                    tint = Color.White,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            Button(
+                onClick = { onStartCall(resolvedTitle, saveAsDeck) },
+                modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp).testTag("file-practice-start-call"),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = MuralColors.Orange,
+                    contentColor = MuralColors.Ink,
+                ),
+                shape = CircleShape,
+            ) {
+                MuralIcon(MuralSymbol.Mic, Modifier.size(18.dp), color = MuralColors.Ink)
+                Spacer(Modifier.width(8.dp))
+                Text("Start Practice Call")
+            }
+
+            MuralTextButton(
+                onClick = { onPrepareWithoutCall(resolvedTitle, saveAsDeck) },
+                modifier = Modifier.fillMaxWidth().testTag("file-practice-secondary-action"),
+            ) {
+                Text(if (saveAsDeck) "Save to Words for Later" else "Prepare on Talk Screen")
+            }
+        }
+    }
+}
+
+@Composable
+private fun PracticeImportModeOption(
+    selected: Boolean,
+    title: String,
+    subtitle: String,
+    tag: String,
+    onClick: () -> Unit,
+) {
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(18.dp))
+            .testTag(tag)
+            .selectable(selected = selected, role = Role.RadioButton, onClick = onClick),
+        shape = RoundedCornerShape(18.dp),
+        color = if (selected) MuralColors.Peach else MuralColors.Surface,
+        border = BorderStroke(
+            width = if (selected) 1.5.dp else 1.dp,
+            color = if (selected) MuralColors.Orange else MuralColors.Secondary.copy(alpha = 0.14f),
+        ),
+    ) {
+        Row(
+            Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(22.dp)
+                    .background(
+                        color = if (selected) MuralColors.Orange else MuralColors.SurfaceBright,
+                        shape = CircleShape,
+                    ),
+                contentAlignment = Alignment.Center,
+            ) {
+                if (selected) {
+                    MuralIcon(MuralSymbol.Check, Modifier.size(13.dp), color = MuralColors.Ink)
+                }
+            }
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(title, style = MaterialTheme.typography.titleSmall, color = MuralColors.Ink)
+                Text(subtitle, style = MaterialTheme.typography.bodySmall, color = MuralColors.Secondary)
+            }
+        }
+    }
 }

@@ -18,9 +18,9 @@ require(muralPurchaseChannel in listOf("play", "stripe")) { "mural.purchaseChann
 val muralMinuteEnvironment = muralConfiguration("mural.minutePurchaseEnvironment").ifBlank { "test" }
 require(muralMinutePurchases in listOf("false", "true")) { "mural.minutePurchasesEnabled must be false or true" }
 require(muralMinuteEnvironment in listOf("test", "live")) { "mural.minutePurchaseEnvironment must be test or live" }
-val muralVersionCode = muralConfiguration("mural.versionCode").ifBlank { "16" }.toIntOrNull()
+val muralVersionCode = muralConfiguration("mural.versionCode").ifBlank { "17" }.toIntOrNull()
 require(muralVersionCode != null && muralVersionCode in 12..2_100_000_000) { "mural.versionCode must be a supported positive Android version code" }
-val geminiLiveModel = muralConfiguration("mural.geminiLiveModel").ifBlank { "gemini-3.8-live" }
+val geminiLiveModel = muralConfiguration("mural.geminiLiveModel").ifBlank { "gemini-4-live" }
 val geminiLiveVoice = muralConfiguration("mural.geminiLiveVoice").ifBlank { "Kore" }
 val geminiTeachingModel = muralConfiguration("mural.geminiTeachingModel").ifBlank { "gemini-3.8-flash" }
 require(Regex("gemini-[a-z0-9.-]{1,80}").matches(geminiLiveModel) &&
@@ -45,7 +45,7 @@ android {
         minSdk = 26
         targetSdk = 36
         versionCode = muralVersionCode
-        versionName = muralConfiguration("mural.versionName").ifBlank { "0.2.0" }
+        versionName = muralConfiguration("mural.versionName").ifBlank { "0.3.0" }
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         buildConfigField("String", "GEMINI_LIVE_MODEL", buildString(geminiLiveModel))
         buildConfigField("String", "GEMINI_LIVE_VOICE", buildString(geminiLiveVoice))

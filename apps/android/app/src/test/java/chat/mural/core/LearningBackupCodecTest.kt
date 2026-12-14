@@ -72,6 +72,7 @@ class LearningBackupCodecTest {
             ),
         )
         val settings = LearningSettings(
+            geminiLiveModel = "gemini-3.8-live",
             geminiVoice = "Fenrir",
             coachStyle = CoachStyle.STRICT_COACH,
             audioEnvironment = AudioEnvironment.NOISY,
@@ -108,6 +109,7 @@ class LearningBackupCodecTest {
         assertTrue(legacyDecoded.learnerMemories.isEmpty())
         assertEquals(AudioEnvironment.QUIET, legacyDecoded.learningSettings.audioEnvironment)
         assertFalse(legacyDecoded.learningSettings.pushToTalkEnabled)
+        assertEquals("", legacyDecoded.learningSettings.geminiLiveModel)
     }
 
     @Test
@@ -154,6 +156,7 @@ class LearningBackupCodecTest {
                 ),
             ),
             learningSettings = LearningSettings(
+                geminiLiveModel = "gemini-3.8-live",
                 geminiVoice = "Aoede",
                 coachStyle = CoachStyle.RELAXED_FRIEND,
                 audioEnvironment = AudioEnvironment.NOISY,
@@ -248,6 +251,7 @@ class LearningBackupCodecTest {
         assertEquals(2, merged.sessionReports.size)
         assertEquals(2, merged.sentenceCards.size)
         // Preserves local settings while merging daily activity idempotently
+        assertEquals("gemini-3.8-live", merged.learningSettings.geminiLiveModel)
         assertEquals("Aoede", merged.learningSettings.geminiVoice)
         assertEquals(CoachStyle.RELAXED_FRIEND, merged.learningSettings.coachStyle)
         assertEquals(AudioEnvironment.NOISY, merged.learningSettings.audioEnvironment)

@@ -1,7 +1,14 @@
 package chat.mural.ui
 
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.MutatePriority
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.DragScope
+import androidx.compose.foundation.gestures.DraggableState
+import androidx.compose.foundation.gestures.Orientation
+import androidx.compose.foundation.gestures.ScrollableDefaults
+import androidx.compose.foundation.gestures.ScrollableState
+import androidx.compose.foundation.gestures.draggable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -15,6 +22,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
@@ -24,12 +33,101 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
 import chat.mural.R
+import kotlinx.coroutines.launch
+
+/**
+ * Consumes leftover downward scroll deltas and fling velocities from scrollable content inside a
+ * [ModalBottomSheet] so scrolling back up to the top never drags or dismisses the sheet. Users
+ * can still dismiss via the drag handle, Done/Close button, scrim tap, or system Back.
+ */
+internal fun preventSheetDismissOnScrollConnection(): NestedScrollConnection = object : NestedScrollConnection {
+    override fun onPostScroll(
+        consumed: Offset,
+        available: Offset,
+        source: NestedScrollSource,
+    ): Offset = if (available.y > 0f) Offset(0f, available.y) else Offset.Zero
+
+    override suspend fun onPostFling(
+        consumed: Velocity,
+        available: Velocity,
+    ): Velocity = if (available.y > 0f) Velocity(0f, available.y) else Velocity.Zero
+}
+
+/**
+ * Adapts a [ScrollableState] into a vertical [DraggableState] so non-scrolling sticky headers and
+ * footers inside a [ModalBottomSheet] forward vertical drags to the sheet's scrollable body
+ * without dragging the sheet itself or exposing bogus `ScrollBy` accessibility actions.
+ */
+internal fun scrollForwardingDraggableState(scrollState: ScrollableState): DraggableState =
+    object : DraggableState {
+        override suspend fun drag(
+            dragPriority: MutatePriority,
+            block: suspend DragScope.() -> Unit,
+        ) {
+            scrollState.scroll(dragPriority) {
+                val dragScope = object : DragScope {
+                    override fun dragBy(pixels: Float) {
+                        if (pixels.isFinite() && pixels != 0f) {
+                            scrollBy(-pixels)
+                        }
+                    }
+                }
+                dragScope.block()
+            }
+        }
+
+        override fun dispatchRawDelta(delta: Float) {
+            if (delta.isFinite() && delta != 0f) {
+                scrollState.dispatchRawDelta(-delta)
+            }
+        }
+    }
 
 @Composable
-internal fun SettingsSheetHeader(title: String, onDismiss: () -> Unit, actionLabel: Int = R.string.settings_done) {
-    Row(Modifier.fillMaxWidth().padding(start = 22.dp, end = 14.dp, bottom = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+internal fun Modifier.forwardVerticalDragToScroll(scrollState: ScrollableState): Modifier {
+    val flingBehavior = ScrollableDefaults.flingBehavior()
+    val draggableState = remember(scrollState) { scrollForwardingDraggableState(scrollState) }
+    val scope = rememberCoroutineScope()
+    return this.draggable(
+        state = draggableState,
+        orientation = Orientation.Vertical,
+        onDragStopped = { velocity ->
+            if (velocity.isFinite() && velocity != 0f) {
+                scope.launch {
+                    scrollState.scroll(MutatePriority.UserInput) {
+                        with(flingBehavior) {
+                            performFling(-velocity)
+                        }
+                    }
+                }
+            }
+        },
+    )
+}
+
+@Composable
+internal fun SettingsSheetHeader(
+    title: String,
+    onDismiss: () -> Unit,
+    actionLabel: Int = R.string.settings_done,
+    scrollState: ScrollableState? = null,
+) {
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .then(
+                if (scrollState != null) {
+                    Modifier.forwardVerticalDragToScroll(scrollState)
+                } else {
+                    Modifier
+                },
+            )
+            .padding(start = 22.dp, end = 14.dp, bottom = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
         Text(title, style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f).semantics { heading() })
         MuralTextButton(onDismiss, Modifier.testTag("settings-done")) {
             Text(stringResource(actionLabel), color = MuralColors.Secondary)

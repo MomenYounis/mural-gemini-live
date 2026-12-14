@@ -32,11 +32,18 @@ internal class ConversationProviderStore(context: Context) {
         }.toString()).commit())
     }
     /** Android-only measurement/provenance; never part of the iPhone-compatible learning archive. */
-    suspend fun recordGeminiUsage(localID: String, elapsedMS: Long, input: Long, output: Long) = withContext(Dispatchers.IO) {
+    suspend fun recordGeminiUsage(
+        localID: String,
+        elapsedMS: Long,
+        input: Long,
+        output: Long,
+        model: String = chat.mural.BuildConfig.GEMINI_LIVE_MODEL,
+    ) = withContext(Dispatchers.IO) {
+        val recordedModel = model.trim().ifBlank { chat.mural.BuildConfig.GEMINI_LIVE_MODEL }
         check(preferences.edit().putString("gemini_usage.$localID", buildJsonObject {
             put("elapsedMilliseconds", elapsedMS.coerceAtLeast(0)); put("inputTokens", input.coerceAtLeast(0))
             put("outputTokens", output.coerceAtLeast(0)); put("usageFinal", false)
-            put("timing", "local-estimate"); put("model", chat.mural.BuildConfig.GEMINI_LIVE_MODEL)
+            put("timing", "local-estimate"); put("model", recordedModel)
         }.toString()).commit())
     }
     suspend fun geminiElapsedMilliseconds(): Long = withContext(Dispatchers.IO) {

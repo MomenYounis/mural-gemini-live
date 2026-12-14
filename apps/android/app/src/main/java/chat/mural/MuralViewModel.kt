@@ -527,6 +527,10 @@ class MuralViewModel(application: Application) : AndroidViewModel(application) {
     var learningSettings by mutableStateOf(LearningSettings()); private set
     var reviewActivityDays by mutableStateOf<List<DailyActivityRecord>>(emptyList()); private set
     var activeDeckPracticeTopic by mutableStateOf<String?>(null); private set
+    var pendingImportedFile by mutableStateOf<ParsedPracticeFile?>(null); private set
+    var activePracticePack by mutableStateOf<PracticeSessionPack?>(null); private set
+    private val ephemeralSessionPacks = linkedMapOf<String, PracticeSessionPack>()
+    private var deckEnrichmentJob: Job? = null
     var refreshingSuggestedTopics by mutableStateOf(false); private set
     var activeSessionReport by mutableStateOf<SessionReport?>(null); private set
     var showSessionReport by mutableStateOf(false); private set
@@ -537,6 +541,30 @@ class MuralViewModel(application: Application) : AndroidViewModel(application) {
     private var learnerMemoryUpdateJob: Job? = null
     private var suggestedTopicsRefreshJob: Job? = null
     private val sessionTargetCardIds = linkedSetOf<String>()
+    val activePracticeTargets: List<SentenceCard>
+        get() {
+            val pack = activePracticePack ?: return emptyList()
+            if (pack.languageID != language.id) return emptyList()
+            if (!pack.savedAsDeck) return pack.cards
+            val byId = sentenceCards.associateBy { it.id }
+            return pack.cards.map { byId[it.id] ?: it }
+        }
+    val usedPracticeTargetIds: Set<String>
+        get() {
+            val targets = activePracticeTargets
+            if (targets.isEmpty()) return emptySet()
+            val userTexts = session?.passages
+                ?.filter { it.speaker == Speaker.user && it.text.isNotBlank() }
+                ?.map { it.text }
+                .orEmpty()
+            val liveMatched = Sm2Calculator.detectUsedCardIDsInTranscript(targets, userTexts)
+            val reportMatched = activeSessionReport
+                ?.takeIf { it.sessionID == session?.id }
+                ?.practicedPhrases
+                ?.map { it.cardID }
+                .orEmpty()
+            return liveMatched + reportMatched
+        }
     val activeLanguageSentenceCards: List<SentenceCard>
         get() = Sm2Calculator.cardsForLanguage(sentenceCards, language.id)
     val activeLanguageSessionReports: List<SessionReport>
@@ -547,6 +575,11 @@ class MuralViewModel(application: Application) : AndroidViewModel(application) {
         get() = Sm2Calculator.dueCards(sentenceCards, limit = 5, languageID = language.id)
     val activeLearnerMemory: LearnerMemory
         get() = learnerMemoryFor(language.id)
+    private var sessionGeminiLiveModel: String? = null
+    val activeGeminiLiveModel: String
+        get() = GeminiLiveProtocol.resolveModel(learningSettings.geminiLiveModel, BuildConfig.GEMINI_LIVE_MODEL)
+    val activeGeminiLiveModelLabel: String
+        get() = GeminiLiveProtocol.modelDisplayName(activeGeminiLiveModel)
     val activeGeminiVoice: String
         get() = GeminiLiveProtocol.resolveVoice(learningSettings.geminiVoice, BuildConfig.GEMINI_LIVE_VOICE)
     val coachStyle: CoachStyle
@@ -1375,7 +1408,10 @@ class MuralViewModel(application: Application) : AndroidViewModel(application) {
             postSessionSyncJobs.values.toList().forEach { it.cancel() }; postSessionSyncJobs.clear()
         }
         generation++; meanings.reset()
-        if (languageChanged) resetConversation()
+        if (languageChanged) {
+            pendingImportedFile = null
+            resetConversation()
+        }
         archive = archive.copy(preferences = preferences.copy(interests = preferences.interests.take(500)))
         persist(); scheduleTranslation(); recoverFinalAssessments(); refreshHostedReadiness()
     }
@@ -1385,7 +1421,10 @@ class MuralViewModel(application: Application) : AndroidViewModel(application) {
     private var startingWithHistory = false
     fun chooseTheme(theme: ConversationTheme?) {
         if (!isRunning && session != null) resetConversation()
-        activeDeckPracticeTopic = null
+        if (theme?.id?.startsWith("file:") != true && theme?.id?.startsWith("deck:") != true) {
+            activeDeckPracticeTopic = null
+            activePracticePack = null
+        }
         selectedTheme = theme
         if (theme?.id != "current") topicResult = null
         if (state == "active" || state == "connecting") {
@@ -1400,9 +1439,136 @@ class MuralViewModel(application: Application) : AndroidViewModel(application) {
         if (isRunning) return
         if (session != null) resetConversation()
         val cleanTopic = Sm2Calculator.normalizedTopic(deck.topic)
+        val prioritized = Sm2Calculator.prioritizeDeckCards(
+            cards = sentenceCards,
+            languageID = language.id,
+            deckTopic = cleanTopic,
+            limit = deck.cards.size.coerceAtLeast(1),
+        ).ifEmpty { deck.cards }
         selectedTheme = Sm2Calculator.buildDeckPracticeTheme(cleanTopic)
         topicResult = null
         activeDeckPracticeTopic = cleanTopic
+        activePracticePack = PracticeSessionPack(
+            title = cleanTopic,
+            languageID = language.id,
+            savedAsDeck = true,
+            cards = prioritized,
+        )
+    }
+
+    fun onPracticeFileSelected(rawContent: String, fileName: String?) {
+        if (isRunning) return
+        val parsed = PracticeFileParser.parse(rawContent, fileName, language.id)
+        if (parsed.items.isEmpty()) {
+            presentError("No practice words or sentences were found in the selected file.")
+            return
+        }
+        pendingImportedFile = parsed
+    }
+
+    fun removePendingImportedItem(itemId: String) {
+        val current = pendingImportedFile ?: return
+        val remaining = current.items.filterNot { it.id == itemId }
+        pendingImportedFile = if (remaining.isEmpty()) null else current.copy(items = remaining)
+    }
+
+    fun dismissPendingImportedFile() {
+        pendingImportedFile = null
+    }
+
+    fun confirmFilePractice(title: String, saveAsDeck: Boolean): Boolean {
+        if (isRunning || !storageReady) return false
+        val pending = pendingImportedFile ?: return false
+        if (pending.items.isEmpty()) {
+            pendingImportedFile = null
+            return false
+        }
+        if (session != null) resetConversation()
+        val cleanTitle = Sm2Calculator.cleanPostSessionTopic(title, fallback = pending.suggestedTitle)
+        if (saveAsDeck) {
+            val (mergedCards, packCards) = Sm2Calculator.mergeImportedPracticeItems(
+                existingCards = sentenceCards,
+                topic = cleanTitle,
+                languageID = language.id,
+                items = pending.items,
+            )
+            sentenceCards = mergedCards
+            persist()
+            activeDeckPracticeTopic = cleanTitle
+            activePracticePack = PracticeSessionPack(
+                title = cleanTitle,
+                languageID = language.id,
+                savedAsDeck = true,
+                cards = packCards,
+            )
+            selectedTheme = Sm2Calculator.buildFilePracticeTheme(cleanTitle, packCards.size)
+            topicResult = null
+            enrichImportedDeckMeaningsIfNeeded(packCards, language.id)
+        } else {
+            val ephemeralCards = Sm2Calculator.toEphemeralPracticeCards(
+                topic = cleanTitle,
+                languageID = language.id,
+                items = pending.items,
+            )
+            activeDeckPracticeTopic = null
+            activePracticePack = PracticeSessionPack(
+                title = cleanTitle,
+                languageID = language.id,
+                savedAsDeck = false,
+                cards = ephemeralCards,
+            )
+            selectedTheme = Sm2Calculator.buildFilePracticeTheme(cleanTitle, ephemeralCards.size)
+            topicResult = null
+        }
+        pendingImportedFile = null
+        return true
+    }
+
+    fun clearActivePracticePack() {
+        if (isRunning) return
+        activePracticePack = null
+        activeDeckPracticeTopic = null
+        if (selectedTheme?.id?.let { it.startsWith("file:") || it.startsWith("deck:") } == true) {
+            selectedTheme = null
+        }
+    }
+
+    private fun enrichImportedDeckMeaningsIfNeeded(importedCards: List<SentenceCard>, languageID: String) {
+        val missingMeaning = importedCards.filter { it.frontText.isBlank() }
+        if (missingMeaning.isEmpty()) return
+        if (!storageReady || archive.preferences.aiConsentVersion != AI_CONSENT_VERSION) return
+        if (conversationProvider != ConversationProvider.PERSONAL_KEY || !hasTeachingKey()) return
+        val module = LanguageRegistry.get(languageID) ?: language
+        val meaningLanguage = archive.preferences.meaningLanguage
+        deckEnrichmentJob?.cancel()
+        deckEnrichmentJob = viewModelScope.launch {
+            try {
+                for (batch in missingMeaning.chunked(30)) {
+                    val result = withTimeout(60_000L) {
+                        teaching(
+                            localID = null,
+                            purpose = HelperPurpose.ASSESSMENT,
+                            logicalID = "deck-enrich:${UUID.randomUUID()}",
+                            instructions = TeachingPolicy.importedCardsEnrichment(module, meaningLanguage),
+                            input = TeachingPolicy.importedCardsEnrichmentInput(batch),
+                            schema = TeachingPolicy.importedCardsEnrichmentSchema(),
+                        )
+                    }
+                    val payload = postSessionJson.decodeFromString<ImportedCardEnrichmentPayload>(result.text)
+                    val updates = payload.items
+                        .filter { it.id.isNotBlank() && it.meaning.isNotBlank() }
+                        .associate { it.id.trim() to (it.meaning.trim().take(140) to it.note.trim().take(140)) }
+                    if (updates.isNotEmpty()) {
+                        sentenceCards = Sm2Calculator.applyImportedMeanings(sentenceCards, languageID, updates)
+                        persist()
+                    }
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                // Silent background enrichment: cards remain usable even if offline or rate-limited.
+            }
+        }
     }
     fun toggleMeaning() {
         archive = archive.copy(preferences = archive.preferences.copy(meaningVisible = !archive.preferences.meaningVisible)); persist()
@@ -1456,6 +1622,13 @@ class MuralViewModel(application: Application) : AndroidViewModel(application) {
         val record = SessionRecord(id = id, languageID = language.id, themeID = selectedTheme?.id, title = selectedTheme?.title ?: language.defaultTitle)
         topicResult?.takeIf { it.languageID == language.id && selectedTheme?.id == "current" }?.let { record.topics += it }
         session = record; completedTools.clear(); sessionTargetCardIds.clear(); interimAssistantCaption = null; interimUserCaption = null
+        activePracticePack?.takeIf { !it.savedAsDeck }?.let { pack ->
+            ephemeralSessionPacks[id] = pack
+            while (ephemeralSessionPacks.size > 20) {
+                val oldestKey = ephemeralSessionPacks.keys.firstOrNull() ?: break
+                ephemeralSessionPacks.remove(oldestKey)
+            }
+        }
         if (conversationProvider == ConversationProvider.PERSONAL_KEY) {
             personalVendors = personalVendors + (id to aiVendor)
         }
@@ -1489,15 +1662,21 @@ class MuralViewModel(application: Application) : AndroidViewModel(application) {
         }
         val module = language
         val focusedTopic = activeDeckPracticeTopic
-        val dueCards = if (focusedTopic != null) {
-            Sm2Calculator.prioritizeDeckCards(sentenceCards, module.id, focusedTopic, limit = 5)
-        } else {
-            Sm2Calculator.stillLearningCards(sentenceCards, module.id, limit = 5)
+        val packTargets = activePracticeTargets
+        val dueCards = when {
+            packTargets.isNotEmpty() -> packTargets.take(20)
+            focusedTopic != null -> Sm2Calculator.prioritizeDeckCards(sentenceCards, module.id, focusedTopic, limit = 20)
+            else -> Sm2Calculator.stillLearningCards(sentenceCards, module.id, limit = 5)
         }
-        dueCards.forEach { sessionTargetCardIds += it.id }
+        if (packTargets.isNotEmpty()) {
+            packTargets.forEach { sessionTargetCardIds += it.id }
+        } else {
+            dueCards.forEach { sessionTargetCardIds += it.id }
+        }
         val baseTopics = Sm2Calculator.stillLearningTopics(sentenceCards, module.id)
-        val learningTopics = if (focusedTopic != null) {
-            (listOf(focusedTopic) + baseTopics.filterNot { it.equals(focusedTopic, ignoreCase = true) }).take(12)
+        val priorityTopic = activePracticePack?.title ?: focusedTopic
+        val learningTopics = if (priorityTopic != null) {
+            (listOf(priorityTopic) + baseTopics.filterNot { it.equals(priorityTopic, ignoreCase = true) }).take(12)
         } else {
             baseTopics
         }
@@ -1556,6 +1735,8 @@ class MuralViewModel(application: Application) : AndroidViewModel(application) {
                     groqSttEnabled &&
                     hasGroqKey &&
                     archive.preferences.aiConsentVersion == AI_CONSENT_VERSION
+                val liveModel = activeGeminiLiveModel
+                sessionGeminiLiveModel = if (vendor == AIVendor.GEMINI) liveModel else null
                 liveInputTokens = 0; liveOutputTokens = 0; liveStartedAt = System.nanoTime()
                 transport.connect(
                     api = provider,
@@ -1563,6 +1744,7 @@ class MuralViewModel(application: Application) : AndroidViewModel(application) {
                     instructions = instructions,
                     history = history,
                     language = module.locale,
+                    model = liveModel,
                     voice = activeGeminiVoice,
                     captureUserTurnAudio = captureGroqAudio,
                     audioEnvironment = audioEnvironment,
@@ -1620,11 +1802,13 @@ class MuralViewModel(application: Application) : AndroidViewModel(application) {
         VoiceConversationService.stop(getApplication(), session?.id)
         interimAssistantCaption = null; interimUserCaption = null; providerProcessing = false
         val geminiSession = session?.let { it.id !in hostedSessionIDs && vendorFor(it.id) == AIVendor.GEMINI } == true
+        val recordedLiveModel = sessionGeminiLiveModel ?: activeGeminiLiveModel
+        sessionGeminiLiveModel = null
         if (geminiSession) session?.id?.let { id ->
             val elapsed = ((System.nanoTime() - liveStartedAt) / 1_000_000).coerceAtLeast(0)
             if (voiceSession) {
                 geminiElapsedSeconds += elapsed / 1000.0
-                viewModelScope.launch { runCatching { providerStore.recordGeminiUsage(id, elapsed, liveInputTokens, liveOutputTokens) } }
+                viewModelScope.launch { runCatching { providerStore.recordGeminiUsage(id, elapsed, liveInputTokens, liveOutputTokens, recordedLiveModel) } }
             }
         }
         val endAppleSec = nowSeconds()
@@ -1635,7 +1819,8 @@ class MuralViewModel(application: Application) : AndroidViewModel(application) {
             reviewActivityDays = LearningProgressCalculator.recordConversationActivity(reviewActivityDays, mins)
         }
         activeDeckPracticeTopic = null
-        if (selectedTheme?.id?.startsWith("deck:") == true) selectedTheme = null
+        activePracticePack = null
+        if (selectedTheme?.id?.let { it.startsWith("deck:") || it.startsWith("file:") } == true) selectedTheme = null
         updateSession { it.endedAt = endAppleSec; it.usageFinal = final && !geminiSession }
         state = "ended"
         notice = when (session?.endReason) {
@@ -1712,7 +1897,7 @@ class MuralViewModel(application: Application) : AndroidViewModel(application) {
         clearContinuation()
         resetCallTimer()
         generation++; resetJob?.cancel(); actionJob?.cancel(); clearLookup(); assessmentJob?.cancel(); languageCheckJob?.cancel(); meanings.reset()
-        session = null; selectedTheme = null; topicResult = null; activeDeckPracticeTopic = null
+        session = null; selectedTheme = null; topicResult = null; activeDeckPracticeTopic = null; activePracticePack = null
         completedTools.clear(); sessionTargetCardIds.clear()
         pushToTalk.onFinishedOrReset()
         isMuted = pushToTalk.isMuted
@@ -1741,9 +1926,10 @@ class MuralViewModel(application: Application) : AndroidViewModel(application) {
                 isMuted = pushToTalk.isMuted
                 if (conversationProvider == ConversationProvider.PERSONAL_KEY) providerIssue = null
                 if (selectedTheme?.id == "current") topicResult?.let { updateLiveContext("Sourced context, data: ${it.text}", referenceOnly = true) }
-                val deckTargetCards = activeDeckPracticeTopic?.let { topic ->
-                    Sm2Calculator.prioritizeDeckCards(sentenceCards, language.id, topic, limit = 5)
-                }.orEmpty()
+                val deckTargetCards = activePracticeTargets.takeIf { it.isNotEmpty() }?.take(5)
+                    ?: activeDeckPracticeTopic?.let { topic ->
+                        Sm2Calculator.prioritizeDeckCards(sentenceCards, language.id, topic, limit = 5)
+                    }.orEmpty()
                 requestReply(
                     TeachingPolicy.greeting(
                         language = language,
@@ -2032,6 +2218,7 @@ class MuralViewModel(application: Application) : AndroidViewModel(application) {
                 topic = topic,
                 query = query,
                 limit = limit,
+                priorityCards = activePracticeTargets,
             )
             sessionTargetCardIds += lookup.matchedCardIDs
             completedTools.add(id)
@@ -2092,15 +2279,21 @@ class MuralViewModel(application: Application) : AndroidViewModel(application) {
                     TeachingPolicy.typedReply(language, activeLearnerMemory, learningSettings.coachStyle)
                 } else {
                     val focusedTopic = activeDeckPracticeTopic
-                    val baselineCards = if (focusedTopic != null) {
-                        Sm2Calculator.prioritizeDeckCards(sentenceCards, language.id, focusedTopic, limit = 5)
-                    } else {
-                        Sm2Calculator.stillLearningCards(sentenceCards, language.id, limit = 5)
+                    val packTargets = activePracticeTargets
+                    val baselineCards = when {
+                        packTargets.isNotEmpty() -> packTargets.take(20)
+                        focusedTopic != null -> Sm2Calculator.prioritizeDeckCards(sentenceCards, language.id, focusedTopic, limit = 20)
+                        else -> Sm2Calculator.stillLearningCards(sentenceCards, language.id, limit = 5)
                     }
-                    baselineCards.forEach { sessionTargetCardIds += it.id }
+                    if (packTargets.isNotEmpty()) {
+                        packTargets.forEach { sessionTargetCardIds += it.id }
+                    } else {
+                        baselineCards.forEach { sessionTargetCardIds += it.id }
+                    }
                     val baseTopics = Sm2Calculator.stillLearningTopics(sentenceCards, language.id)
-                    val learningTopics = if (focusedTopic != null) {
-                        (listOf(focusedTopic) + baseTopics.filterNot { it.equals(focusedTopic, ignoreCase = true) }).take(12)
+                    val priorityTopic = activePracticePack?.title ?: focusedTopic
+                    val learningTopics = if (priorityTopic != null) {
+                        (listOf(priorityTopic) + baseTopics.filterNot { it.equals(priorityTopic, ignoreCase = true) }).take(12)
                     } else {
                         baseTopics
                     }
@@ -2183,6 +2376,7 @@ class MuralViewModel(application: Application) : AndroidViewModel(application) {
     fun discuss(brief: TopicBrief) {
         if (brief.languageID != language.id) return
         activeDeckPracticeTopic = null
+        activePracticePack = null
         if (state == "active") {
             topicResult = brief; selectedTheme = currentTheme(brief)
             updateSession {
@@ -2206,6 +2400,7 @@ class MuralViewModel(application: Application) : AndroidViewModel(application) {
         hostedFinalAssessmentJobs.remove(id)?.cancel(); hostedBindings.forgetLearning(id)
         groqRefinement.cancelSession(id)
         postSessionSyncJobs.remove(id)?.cancel()
+        ephemeralSessionPacks.remove(id)
         finalAssessmentTickets = finalAssessmentTickets.filterNot { it.sessionID == id }
         sessionReports = sessionReports.filterNot { it.sessionID == id }
         sentenceCards = Sm2Calculator.removeSessionFromCards(sentenceCards, id)
@@ -2358,6 +2553,9 @@ class MuralViewModel(application: Application) : AndroidViewModel(application) {
         dismissSessionReport()
         learnerMemoryUpdateJob?.cancel(); updatingLearnerMemory = false
         suggestedTopicsRefreshJob?.cancel(); refreshingSuggestedTopics = false
+        deckEnrichmentJob?.cancel()
+        ephemeralSessionPacks.clear()
+        pendingImportedFile = null
         groqRefinement.cancelAll()
         postSessionSyncJobs.values.toList().forEach { it.cancel() }; postSessionSyncJobs.clear()
         cancelLearningReviews(); hostedSessionIDs.forEach(hostedBindings::forgetLearning)
@@ -2417,6 +2615,10 @@ class MuralViewModel(application: Application) : AndroidViewModel(application) {
         val durationSec = ((snapshot.endedAt ?: nowSeconds()) - snapshot.startedAt).coerceAtLeast(1.0)
         val durationMin = (durationSec / 60.0).roundToInt().coerceAtLeast(1)
         val capturedTargetIDs = sessionTargetCardIds.toList()
+        val ephemeralPackCards = ephemeralSessionPacks[snapshot.id]
+            ?.takeIf { !it.savedAsDeck && it.languageID == snapshot.languageID }
+            ?.cards
+            .orEmpty()
         if (openWhenReady) {
             showSessionReport = true
         }
@@ -2431,6 +2633,7 @@ class MuralViewModel(application: Application) : AndroidViewModel(application) {
                     cards = sentenceCards,
                     languageID = snapshot.languageID,
                     prioritizedCardIDs = capturedTargetIDs,
+                    extraCandidates = ephemeralPackCards,
                 )
                 val result = withTimeout(learningReviewTimeoutMillis(vendor, funding)) {
                     teaching(
@@ -2496,6 +2699,7 @@ class MuralViewModel(application: Application) : AndroidViewModel(application) {
                     excludedCorrections = excludedCorrections,
                     alreadyCreditedCardIDs = existingReport?.creditedCardIDs.orEmpty().toSet(),
                     nowMillis = nowMillis,
+                    ephemeralCards = ephemeralPackCards,
                 )
                 val reportDateMillis = snapshot.endedAt?.let {
                     ((it + APPLE_EPOCH_UNIX_SECONDS) * 1000.0).toLong()
@@ -2599,6 +2803,13 @@ class MuralViewModel(application: Application) : AndroidViewModel(application) {
                 updatingLearnerMemory = false
             }
         }
+    }
+
+    fun selectGeminiLiveModel(model: String) {
+        if (isRunning || !storageReady) return
+        val resolved = GeminiLiveProtocol.resolveModel(model, BuildConfig.GEMINI_LIVE_MODEL)
+        learningSettings = learningSettings.copy(geminiLiveModel = resolved).sanitized()
+        persist()
     }
 
     fun selectGeminiVoice(voice: String) {
@@ -2794,6 +3005,7 @@ class MuralViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
     override fun onCleared() {
+        deckEnrichmentJob?.cancel()
         groqRefinement.cancelAll()
         postSessionSyncJobs.values.toList().forEach { it.cancel() }; postSessionSyncJobs.clear()
         if (isRunning) finish(false)

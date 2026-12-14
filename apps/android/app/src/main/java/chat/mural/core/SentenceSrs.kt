@@ -216,6 +216,184 @@ object Sm2Calculator {
         )
     }
 
+    fun buildFilePracticeTheme(title: String, itemCount: Int): ConversationTheme {
+        val cleanTitle = cleanPostSessionTopic(title, fallback = PracticeFileParser.DEFAULT_TITLE)
+        val slug = cleanTitle
+            .lowercase(Locale.ROOT)
+            .replace(Regex("[^\\p{L}\\p{N}]+"), "-")
+            .trim('-')
+            .ifEmpty { "custom" }
+        return ConversationTheme(
+            id = "file:$slug",
+            title = cleanTitle,
+            subtitle = "Practice $itemCount ${if (itemCount == 1) "item" else "items"} in natural conversation",
+            symbol = "sparkles",
+            category = "File Practice",
+            situation = "Create one cohesive, natural scenario or conversation around \"$cleanTitle\" where the learner gets organic opportunities to use their uploaded target words and sentences in context, without ever mentioning files, lists, flashcards, or tests.",
+            colorIndex = 0,
+        )
+    }
+
+    fun toEphemeralPracticeCards(
+        topic: String,
+        languageID: String,
+        items: List<PracticeFileItem>,
+        nowMillis: Long = System.currentTimeMillis(),
+    ): List<SentenceCard> {
+        val cleanTopic = normalizedTopic(topic)
+        return items.mapNotNull { item ->
+            val back = item.targetText.trim()
+            if (back.isEmpty()) return@mapNotNull null
+            SentenceCard(
+                id = "ephemeral:${item.id}",
+                topic = cleanTopic,
+                languageID = languageID,
+                frontText = item.meaningText.trim(),
+                backText = back,
+                explanation = "",
+                userOriginalMistake = "",
+                repetitionCount = 0,
+                easeFactor = DEFAULT_EASE_FACTOR,
+                intervalDays = 0,
+                nextReviewDate = nowMillis,
+            )
+        }
+    }
+
+    fun mergeImportedPracticeItems(
+        existingCards: List<SentenceCard>,
+        topic: String,
+        languageID: String,
+        items: List<PracticeFileItem>,
+        nowMillis: Long = System.currentTimeMillis(),
+    ): Pair<List<SentenceCard>, List<SentenceCard>> {
+        val cleanTopic = normalizedTopic(topic)
+        val mutable = existingCards.toMutableList()
+        val resolvedPackCards = mutableListOf<SentenceCard>()
+        for (item in items) {
+            val back = item.targetText.trim()
+            if (back.isEmpty()) continue
+            val front = item.meaningText.trim()
+            val existingIndex = mutable.indexOfFirst {
+                it.languageID == languageID &&
+                    it.backText.trim().equals(back, ignoreCase = true)
+            }
+            if (existingIndex >= 0) {
+                val existing = mutable[existingIndex]
+                val updated = existing.copy(
+                    topic = cleanTopic,
+                    frontText = front.ifEmpty { existing.frontText },
+                )
+                mutable[existingIndex] = updated
+                resolvedPackCards += updated
+            } else {
+                val created = SentenceCard(
+                    topic = cleanTopic,
+                    languageID = languageID,
+                    frontText = front,
+                    backText = back,
+                    explanation = "",
+                    userOriginalMistake = "",
+                    repetitionCount = 0,
+                    easeFactor = DEFAULT_EASE_FACTOR,
+                    intervalDays = 0,
+                    nextReviewDate = nowMillis,
+                )
+                mutable += created
+                resolvedPackCards += created
+            }
+        }
+        return mutable.toList() to resolvedPackCards
+    }
+
+    fun applyImportedMeanings(
+        existingCards: List<SentenceCard>,
+        languageID: String,
+        enrichments: Map<String, Pair<String, String>>,
+    ): List<SentenceCard> {
+        if (enrichments.isEmpty()) return existingCards
+        return existingCards.map { card ->
+            if (card.languageID != languageID) return@map card
+            val update = enrichments[card.id] ?: return@map card
+            val meaning = update.first.trim()
+            val note = update.second.trim()
+            val nextFront = if (card.frontText.isBlank() && meaning.isNotEmpty()) meaning else card.frontText
+            val nextExplanation = if (card.explanation.isBlank() && note.isNotEmpty()) note else card.explanation
+            if (nextFront == card.frontText && nextExplanation == card.explanation) card
+            else card.copy(frontText = nextFront, explanation = nextExplanation)
+        }
+    }
+
+    fun detectUsedCardIDsInTranscript(
+        cards: List<SentenceCard>,
+        userPassages: List<String>,
+    ): Set<String> {
+        if (cards.isEmpty() || userPassages.isEmpty()) return emptySet()
+        val normalizedPassages = userPassages
+            .map(::normalizeForMatch)
+            .filter { it.isNotEmpty() }
+        if (normalizedPassages.isEmpty()) return emptySet()
+
+        val passageWordSets = normalizedPassages.map { text ->
+            text.split(' ').filter { it.isNotEmpty() }.toSet()
+        }
+        val allSpokenWords = passageWordSets.flatten().toSet()
+
+        val matchedIds = linkedSetOf<String>()
+        for (card in cards) {
+            val normTarget = normalizeForMatch(card.backText)
+            if (normTarget.isEmpty()) continue
+            val targetTokens = normTarget.split(' ').filter { it.isNotEmpty() }
+            if (targetTokens.isEmpty()) continue
+
+            val boundaryRegex = Regex("(^|\\s)${Regex.escape(normTarget)}(\\s|$)")
+            val exactPhraseMatch = normalizedPassages.any { boundaryRegex.containsMatchIn(it) }
+            val matched = when {
+                exactPhraseMatch -> true
+                targetTokens.size == 1 -> wordMatchesSpoken(targetTokens[0], allSpokenWords)
+                targetTokens.size == 2 -> passageWordSets.any { words ->
+                    targetTokens.all { token -> wordMatchesSpoken(token, words) }
+                }
+                else -> {
+                    val contentTokens = targetTokens.filter { it !in SEARCH_STOP_WORDS }
+                    val requiredTokens = if (contentTokens.size >= 2) contentTokens else targetTokens
+                    passageWordSets.any { words ->
+                        val hits = requiredTokens.count { token -> wordMatchesSpoken(token, words) }
+                        hits.toDouble() / requiredTokens.size.toDouble() >= 0.75
+                    }
+                }
+            }
+            if (matched) matchedIds += card.id
+        }
+        return matchedIds
+    }
+
+    private fun wordMatchesSpoken(targetWord: String, spokenWords: Set<String>): Boolean {
+        if (targetWord in spokenWords) return true
+        if (targetWord.length < 4) return false
+        val inflections = buildList {
+            add("${targetWord}s")
+            add("${targetWord}es")
+            add("${targetWord}ed")
+            add("${targetWord}d")
+            add("${targetWord}ing")
+            if (targetWord.endsWith('e')) {
+                val stem = targetWord.dropLast(1)
+                add("${stem}ing")
+                add("${stem}ed")
+            }
+            if (targetWord.endsWith('y') && targetWord.length >= 5) {
+                val stem = targetWord.dropLast(1)
+                add("${stem}ies")
+                add("${stem}ied")
+            }
+        }
+        if (inflections.any { it in spokenWords }) return true
+        return targetWord.length >= 5 && spokenWords.any { spoken ->
+            spoken.startsWith(targetWord) && spoken.length <= targetWord.length + 4
+        }
+    }
+
     fun prioritizeDeckCards(
         cards: List<SentenceCard>,
         languageID: String,
@@ -693,8 +871,23 @@ object Sm2Calculator {
         query: String? = null,
         limit: Int = 5,
         nowMillis: Long = System.currentTimeMillis(),
+        priorityCards: List<SentenceCard> = emptyList(),
     ): LearningPhrasesLookupResult {
-        val matches = searchLearningPhrases(cards, languageID, query, topic, limit, nowMillis)
+        val boundedLimit = limit.coerceIn(1, 8)
+        val priorityForLang = cardsForLanguage(priorityCards, languageID)
+        val matches = if (priorityForLang.isNotEmpty()) {
+            val cleanQuery = query?.trim().orEmpty()
+            val cleanTopic = topic?.trim().orEmpty()
+            if (cleanQuery.isEmpty() && cleanTopic.isEmpty()) {
+                priorityForLang.take(boundedLimit)
+            } else {
+                val combined = (priorityForLang + cards).distinctBy { it.id }
+                searchLearningPhrases(combined, languageID, query, topic, boundedLimit, nowMillis)
+                    .ifEmpty { priorityForLang.take(boundedLimit) }
+            }
+        } else {
+            searchLearningPhrases(cards, languageID, query, topic, boundedLimit, nowMillis)
+        }
         val json = buildJsonObject {
             put("language", languageID)
             put("count", matches.size)
@@ -731,15 +924,23 @@ object Sm2Calculator {
         prioritizedCardIDs: Collection<String>,
         nowMillis: Long = System.currentTimeMillis(),
         maxCandidates: Int = 25,
+        extraCandidates: List<SentenceCard> = emptyList(),
     ): List<SentenceCard> {
         val boundedMax = maxCandidates.coerceAtLeast(0)
         if (boundedMax == 0) return emptyList()
         val langCards = cardsForLanguage(cards, languageID)
-        val byId = langCards.associateBy { it.id }
+        val extraForLang = cardsForLanguage(extraCandidates, languageID)
+        val byId = (extraForLang + langCards).associateBy { it.id }
         val selected = linkedMapOf<String, SentenceCard>()
         for (id in prioritizedCardIDs) {
             if (selected.size >= boundedMax) break
             byId[id]?.let { selected.putIfAbsent(it.id, it) }
+        }
+        if (selected.size < boundedMax) {
+            for (card in extraForLang) {
+                if (selected.size >= boundedMax) break
+                selected.putIfAbsent(card.id, card)
+            }
         }
         if (selected.size < boundedMax) {
             for (card in stillLearningCards(langCards, languageID, nowMillis)) {
@@ -759,6 +960,7 @@ object Sm2Calculator {
         excludedCorrections: Set<String> = emptySet(),
         alreadyCreditedCardIDs: Set<String> = emptySet(),
         nowMillis: Long = System.currentTimeMillis(),
+        ephemeralCards: List<SentenceCard> = emptyList(),
     ): PracticedPhrasesResult {
         val cleanSessionID = sessionID.trim()
         val excluded = excludedCorrections.map { it.trim().lowercase() }.filter { it.isNotEmpty() }.toSet()
@@ -768,8 +970,9 @@ object Sm2Calculator {
         }
         val transcriptWords = normalizedTranscript.split(' ').filter { it.isNotEmpty() }.toSet()
 
-        val cardsById = existingCards
-            .filter { it.languageID == languageID }
+        val persistedForLang = existingCards.filter { it.languageID == languageID }
+        val persistedIds = persistedForLang.map { it.id }.toSet()
+        val cardsById = (ephemeralCards.filter { it.languageID == languageID } + persistedForLang)
             .associateBy { it.id }
         val verified = mutableListOf<PracticedPhrase>()
         val seenIds = mutableSetOf<String>()
@@ -789,11 +992,13 @@ object Sm2Calculator {
                 phrase = card.backText,
                 userQuote = quote,
             )
-            val alreadyCreditedHere = card.id in creditedIds ||
-                (cleanSessionID.isNotEmpty() && card.lastAutoCreditedSessionID == cleanSessionID)
-            if (!alreadyCreditedHere) {
-                toCreditIds += card.id
-                creditedIds += card.id
+            if (card.id in persistedIds) {
+                val alreadyCreditedHere = card.id in creditedIds ||
+                    (cleanSessionID.isNotEmpty() && card.lastAutoCreditedSessionID == cleanSessionID)
+                if (!alreadyCreditedHere) {
+                    toCreditIds += card.id
+                    creditedIds += card.id
+                }
             }
         }
 

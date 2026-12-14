@@ -5,6 +5,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Bundle
+import android.provider.OpenableColumns
 import android.provider.Settings
 import android.widget.Toast
 import androidx.activity.ComponentActivity
@@ -24,6 +25,7 @@ import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import chat.mural.core.ArchiveCodec
 import chat.mural.core.MandarinPinyin
+import chat.mural.core.PracticeFileParser
 import chat.mural.network.IcuHanReader
 import chat.mural.ui.MuralApp
 import chat.mural.ui.MuralStartup
@@ -116,6 +118,15 @@ class MainActivity : ComponentActivity() {
                     }.onFailure { showFailure(it) }
                 }
             }
+            val practiceFileLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+                if (uri != null) lifecycleScope.launch {
+                    runCatching {
+                        withContext(Dispatchers.IO) { readBoundedPracticeFile(uri) }
+                    }.onSuccess { (text, displayName) ->
+                        vm.onPracticeFileSelected(text, displayName)
+                    }.onFailure { showFailure(it) }
+                }
+            }
 
             MuralStartup(loading = vm.loadingHistory) {
             MuralApp(
@@ -133,6 +144,7 @@ class MainActivity : ComponentActivity() {
                 onOpenAppSettings = if (microphonePermanentlyDenied) ({ openAppSettings() }) else null,
                 onExport = { exportLauncher.launch("Mural-learning-backup.json") },
                 onImport = { importLauncher.launch(arrayOf("application/json", "text/plain")) },
+                onImportPracticeFile = { practiceFileLauncher.launch(arrayOf("text/*", "application/octet-stream")) },
                 account = account,
                 onGoogleSignIn = ::signInWithGoogle,
                 onSignOut = { changeAccount(delete = false) },
@@ -204,6 +216,39 @@ class MainActivity : ComponentActivity() {
     override fun onStop() {
         if (!isChangingConfigurations) vm.background()
         super.onStop()
+    }
+
+    private fun readBoundedPracticeFile(uri: Uri): Pair<String, String?> {
+        val displayName = runCatching {
+            contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val col = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    if (col >= 0) cursor.getString(col) else null
+                } else {
+                    null
+                }
+            }
+        }.getOrNull()
+        val ext = displayName?.substringAfterLast('.', "")?.lowercase().orEmpty()
+        if (ext.isNotEmpty() && ext !in setOf("txt", "md", "markdown", "text")) {
+            throw IllegalArgumentException("Select a plain text (.txt or .md) file.")
+        }
+        contentResolver.openInputStream(uri)?.use { input ->
+            val output = ByteArrayOutputStream()
+            val buffer = ByteArray(16 * 1024)
+            var total = 0
+            while (true) {
+                val count = input.read(buffer)
+                if (count < 0) break
+                total += count
+                require(total <= PracticeFileParser.MAX_FILE_BYTES) { "Practice file exceeds the 256 KB limit." }
+                output.write(buffer, 0, count)
+            }
+            val bytes = output.toByteArray()
+            require(bytes.none { it == 0.toByte() }) { "Select a plain text (.txt or .md) file." }
+            return String(bytes, StandardCharsets.UTF_8) to displayName
+        }
+        error(getString(R.string.error_file_open_failed))
     }
 
     private fun readBoundedUtf8(uri: Uri): String {
