@@ -19,7 +19,7 @@ A successful debug assembly writes `app/build/outputs/apk/debug/app-debug.apk`. 
 Only nonsecret model and voice identifiers are configurable, through Gradle properties or the ignored Android `local.properties`:
 
 ```properties
-mural.geminiLiveModel=gemini-4-live
+mural.geminiLiveModel=gemini-live-1
 mural.geminiLiveVoice=Kore
 mural.geminiTeachingModel=gemini-3.8-flash
 ```
