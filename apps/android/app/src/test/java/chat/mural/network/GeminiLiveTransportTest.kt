@@ -58,11 +58,14 @@ class GeminiLiveTransportTest {
         h.stop()
     }
 
-    @Test fun historyIsSentOnceAfterSetupAndNeverOnResumption() = runTest {
+    @Test fun historyIsSentOnceAfterSetupAndNeverOnResumptionForLegacyModels() = runTest {
         val h = Harness(this)
         val history = Json.parseToJsonElement("""[{"role":"assistant","content":"Hello"}]""").jsonArray
-        h.ready(history)
+        h.ready(history = history, model = "gemini-4-live")
         assertEquals(2, h.socket.sent.size)
+        val initialSetup = Json.parseToJsonElement(h.socket.sent.first()).jsonObject["setup"]!!.jsonObject
+        assertTrue(initialSetup["historyConfig"]!!.jsonObject["initialHistoryInClientContent"]!!.jsonPrimitive.boolean)
+        assertTrue(h.socket.sent[1].contains("\"role\":\"model\""))
         h.socket.receive(RESUMABLE)
         runCurrent()
         val old = h.socket
@@ -77,6 +80,34 @@ class GeminiLiveTransportTest {
         assertFalse(h.socket.sent.any { it.contains("Hello") })
         old.receive("{"); runCurrent() // Late old-connection callbacks cannot kill the resumed owner.
         assertTrue(h.failures.isEmpty())
+        h.stop()
+    }
+
+    @Test fun geminiLive1AvoidsHistoryConfigAndModelRoleTurnsAndNeverReembedsOnResumption() = runTest {
+        val h = Harness(this)
+        val history = Json.parseToJsonElement("""[{"role":"assistant","content":"Hello there"},{"role":"user","content":"Hi tutor"}]""").jsonArray
+        h.ready(history = history)
+        // Only the setup frame is sent; no clientContent with role="model" is transmitted.
+        assertEquals(1, h.socket.sent.size)
+        val initialSetup = Json.parseToJsonElement(h.socket.sent.single()).jsonObject["setup"]!!.jsonObject
+        assertEquals("models/gemini-live-1", initialSetup["model"]!!.jsonPrimitive.content)
+        assertFalse(initialSetup.containsKey("historyConfig"))
+        assertFalse(h.socket.sent.any { it.contains("\"role\":\"model\"") })
+        val systemText = initialSetup["systemInstruction"]!!.jsonObject["parts"]!!.jsonArray.single().jsonObject["text"]!!.jsonPrimitive.content
+        assertTrue(systemText.contains("Tutor: Hello there"))
+        assertTrue(systemText.contains("Learner: Hi tutor"))
+
+        h.socket.receive(RESUMABLE)
+        runCurrent()
+        val old = h.socket
+        old.listener.failed()
+        runCurrent(); advanceTimeBy(250); runCurrent()
+        assertEquals(2, h.sockets.values.size)
+        h.socket.open(); runCurrent(); h.socket.receive(SETUP); runCurrent()
+        assertEquals(1, h.socket.sent.size)
+        assertTrue(h.socket.sent.single().contains("handle-placeholder"))
+        assertFalse(h.socket.sent.any { it.contains("Hello there") })
+        assertEquals(1, h.events.count { it == LiveEvent.Resumed })
         h.stop()
     }
 
@@ -185,14 +216,44 @@ class GeminiLiveTransportTest {
     @Test fun goAwayResumesWithoutReplayingUnacknowledgedPcm() = runTest {
         val h = Harness(this); h.ready()
         h.audio.input(ByteArray(640))
+        val firstSocket = h.socket
         h.socket.receive(RESUMABLE)
         h.socket.receive("""{"goAway":{"timeLeft":"3s"}}""")
         runCurrent(); advanceTimeBy(1_000); runCurrent()
         assertTrue(h.events.contains(LiveEvent.Reconnecting))
+        assertEquals(1, firstSocket.closes)
         h.audio.input(ByteArray(640))
         advanceTimeBy(250); runCurrent()
         h.socket.open(); runCurrent(); h.socket.receive(SETUP); runCurrent()
         assertFalse(h.socket.sent.any { it.contains("\"audio\"") })
+        assertTrue(h.events.contains(LiveEvent.Resumed))
+        h.stop()
+    }
+
+    @Test fun goAwayDuringActiveTurnDrainsPlaybackAndReconnectsCleanlyAtTurnBoundary() = runTest {
+        val h = Harness(this); h.ready()
+        val firstSocket = h.socket
+        h.socket.receive("""{"serverContent":{"outputTranscription":{"text":"Finishing sentence."},"modelTurn":{"parts":[{"inlineData":{"mimeType":"audio/pcm;rate=24000","data":"AAA="}}]}}}""")
+        h.socket.receive("""{"sessionResumptionUpdate":{"resumable":false}}""")
+        h.socket.receive("""{"goAway":{"timeLeft":"30s"}}""")
+        runCurrent()
+        // Mid-turn playback is not interrupted early by GoAway while time remains.
+        assertFalse(h.events.contains(LiveEvent.Reconnecting))
+        h.socket.receive("""{"serverContent":{"generationComplete":true,"turnComplete":true}}""")
+        runCurrent()
+        h.audio.drain(); runCurrent()
+        // Still waiting for server to confirm resumable handle before reconnecting.
+        assertFalse(h.events.contains(LiveEvent.Reconnecting))
+        assertTrue(h.events.contains(LiveEvent.PlaybackComplete))
+
+        // Once resumable handle arrives at idle turn boundary, transport drains and reconnects cleanly.
+        h.socket.receive(RESUMABLE); runCurrent()
+        assertTrue(h.events.contains(LiveEvent.Reconnecting))
+        assertEquals(1, firstSocket.closes)
+        advanceTimeBy(250); runCurrent()
+        h.socket.open(); runCurrent(); h.socket.receive(SETUP); runCurrent()
+        assertEquals(1, h.events.count { it == LiveEvent.Resumed })
+        assertTrue(h.socket.sent.single().contains("handle-placeholder"))
         h.stop()
     }
 
@@ -644,30 +705,20 @@ class GeminiLiveTransportTest {
         h.stop()
     }
 
-    @Test fun connectUsesSelectedModelOverrideOrFallsBackToDefaultGemini4Live() = runTest {
+    @Test fun connectUsesSelectedModelOverrideOrFallsBackToDefaultGeminiLive1() = runTest {
         val defaultHarness = Harness(this)
         defaultHarness.ready()
         val defaultSetup = Json.parseToJsonElement(defaultHarness.socket.sent.first()).jsonObject["setup"]!!.jsonObject
-        assertEquals("models/gemini-4-live", defaultSetup["model"]!!.jsonPrimitive.content)
+        assertEquals("models/gemini-live-1", defaultSetup["model"]!!.jsonPrimitive.content)
         defaultHarness.stop()
 
-        val overrideHarness = Harness(this)
-        val connecting = async {
-            overrideHarness.transport.connect(
-                readCredential = { overrideHarness.key },
-                instructions = "Policy",
-                model = "gemini-3.8-live",
-            )
+        for (overrideModel in listOf("gemini-4-live", "gemini-3.8-live")) {
+            val overrideHarness = Harness(this)
+            overrideHarness.ready(model = overrideModel)
+            val overrideSetup = Json.parseToJsonElement(overrideHarness.socket.sent.first()).jsonObject["setup"]!!.jsonObject
+            assertEquals("models/$overrideModel", overrideSetup["model"]!!.jsonPrimitive.content)
+            overrideHarness.stop()
         }
-        runCurrent()
-        overrideHarness.socket.open()
-        runCurrent()
-        overrideHarness.socket.receive(SETUP)
-        runCurrent()
-        connecting.await()
-        val overrideSetup = Json.parseToJsonElement(overrideHarness.socket.sent.first()).jsonObject["setup"]!!.jsonObject
-        assertEquals("models/gemini-3.8-live", overrideSetup["model"]!!.jsonPrimitive.content)
-        overrideHarness.stop()
     }
 
     private fun constantPcm16(sampleValue: Short, sampleCount: Int = 320): ByteArray {
@@ -699,6 +750,7 @@ class GeminiLiveTransportTest {
         val socket get() = sockets.values.last()
         suspend fun ready(
             history: JsonArray = JsonArray(emptyList()),
+            model: String? = null,
             captureUserTurnAudio: Boolean = false,
             audioEnvironment: AudioEnvironment = AudioEnvironment.QUIET,
             pushToTalkEnabled: Boolean = false,
@@ -708,6 +760,7 @@ class GeminiLiveTransportTest {
                     readCredential = { key },
                     instructions = "Policy",
                     history = history,
+                    model = model,
                     captureUserTurnAudio = captureUserTurnAudio,
                     audioEnvironment = audioEnvironment,
                     pushToTalkEnabled = pushToTalkEnabled,

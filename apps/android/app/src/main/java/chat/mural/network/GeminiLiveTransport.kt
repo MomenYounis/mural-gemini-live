@@ -271,8 +271,14 @@ internal class GeminiLiveTransport private constructor(
         attempt.socket = sockets.open(request, object : GeminiSocketListener {
             override fun opened() { worker.launch {
                 if (!current(attempt, epoch)) return@launch
-                val setup = GeminiLiveProtocol.setup(attempt.configuration, attempt.instructions,
-                    if (resumed) attempt.resumptionHandle else null, !resumed && attempt.history.isNotEmpty())
+                val initialHistory = if (!resumed) attempt.history else JsonArray(emptyList())
+                val setup = GeminiLiveProtocol.setup(
+                    config = attempt.configuration,
+                    instructions = attempt.instructions,
+                    handle = if (resumed) attempt.resumptionHandle else null,
+                    hasHistory = initialHistory.isNotEmpty(),
+                    history = initialHistory,
+                )
                 if (!sendNow(attempt, setup, requireReady = false)) setupDone.completeExceptionally(ConnectionException("Google could not accept the voice setup."))
             } }
             override fun message(text: String) {
@@ -291,8 +297,10 @@ internal class GeminiLiveTransport private constructor(
                     if (message == GeminiLiveProtocol.Message.SetupComplete) {
                         if (!setupDone.isCompleted) {
                             if (!resumed && attempt.history.isNotEmpty()) {
-                                if (!sendNow(attempt, GeminiLiveProtocol.history(attempt.history), requireReady = false)) {
-                                    setupDone.completeExceptionally(ConnectionException("The Gemini conversation history could not be restored.")); continue
+                                if (GeminiLiveProtocol.supportsBidiHistoryConfig(attempt.configuration.model)) {
+                                    if (!sendNow(attempt, GeminiLiveProtocol.history(attempt.history), requireReady = false)) {
+                                        setupDone.completeExceptionally(ConnectionException("The Gemini conversation history could not be restored.")); continue
+                                    }
                                 }
                                 attempt.history = JsonArray(emptyList())
                             }
@@ -457,12 +465,15 @@ internal class GeminiLiveTransport private constructor(
             is GeminiLiveProtocol.Message.Resumption -> {
                 attempt.resumable = message.resumable
                 if (message.handle != null) { attempt.resumptionHandle = message.handle; attempt.handleAtNanos = System.nanoTime() }
+                maybeReconnectForGoAway(attempt)
             }
             is GeminiLiveProtocol.Message.GoAway -> {
                 attempt.goAway?.cancel()
+                attempt.goAwayPending = true
+                attempt.goAwaySawBusy = attempt.goAwaySawBusy || outputBusy(attempt)
                 attempt.goAway = worker.launch {
                     delay((message.timeLeftMS - 2_000).coerceAtLeast(0))
-                    if (current(attempt)) networkFailed(attempt, null)
+                    if (current(attempt)) networkFailed(attempt, null, gracefulDrain = true)
                 }
             }
             is GeminiLiveProtocol.Message.Error -> fail(attempt, message.message)
@@ -481,6 +492,22 @@ internal class GeminiLiveTransport private constructor(
     private fun outputBusy(attempt: Attempt) = attempt.replyRequested || attempt.modelActive ||
         attempt.turnReceivedAudio || attempt.pendingDrains > 0 || attempt.audio.queuedMilliseconds > 0 || attempt.audio.playbackBacklogged
 
+    private fun canResume(attempt: Attempt): Boolean =
+        attempt.resumable && attempt.resumptionHandle != null &&
+            System.nanoTime() - attempt.handleAtNanos <= TimeUnit.HOURS.toNanos(2)
+
+    private fun maybeReconnectForGoAway(attempt: Attempt): Boolean {
+        if (!attempt.goAwayPending || !attempt.goAwaySawBusy) return false
+        if (!current(attempt) || attempt.closing.get() || attempt.reconnect?.isActive == true) return false
+        if (outputBusy(attempt) || !canResume(attempt)) return false
+        attempt.goAway?.cancel()
+        attempt.goAway = null
+        attempt.goAwayPending = false
+        attempt.goAwaySawBusy = false
+        networkFailed(attempt, null, gracefulDrain = true)
+        return true
+    }
+
     private fun deferContext(attempt: Attempt, content: String) {
         attempt.pendingContext = ((attempt.pendingContext?.plus("\n") ?: "") + content)
             .takeLast(GeminiLiveProtocol.MAX_TEXT_CHARS - 100)
@@ -488,6 +515,7 @@ internal class GeminiLiveTransport private constructor(
 
     private fun flushContext(attempt: Attempt) {
         if (!attempt.ready || outputBusy(attempt)) return
+        if (maybeReconnectForGoAway(attempt)) return
         if (attempt.pendingContext == null && attempt.pendingReply == null) return
         if (!authorized(attempt)) {
             fail(attempt, "Your Gemini credential is unavailable or changed. Save a key and start a new conversation."); return
@@ -543,11 +571,13 @@ internal class GeminiLiveTransport private constructor(
         else -> false
     }
 
-    private fun networkFailed(attempt: Attempt, code: Int?) {
+    private fun networkFailed(attempt: Attempt, code: Int?, gracefulDrain: Boolean = false) {
         if (!current(attempt) || attempt.closing.get() || attempt.reconnect?.isActive == true) return
         attempt.ready = false
+        attempt.goAwayPending = false
+        attempt.goAwaySawBusy = false
         if (code in listOf(400, 401, 403, 404, 429)) { fail(attempt, GeminiLiveProtocol.safeError(code)); return }
-        if (!attempt.resumable || attempt.resumptionHandle == null || System.nanoTime() - attempt.handleAtNanos > TimeUnit.HOURS.toNanos(2)) {
+        if (!canResume(attempt)) {
             fail(attempt, "Gemini disconnected without a usable resumption state. Your local conversation is saved; start a new conversation to continue."); return
         }
         attempt.socketEpoch++ // Reject queued callbacks from the retired socket immediately.
@@ -564,9 +594,15 @@ internal class GeminiLiveTransport private constructor(
             attempt.pendingTools.clear(); attempt.toolTimeouts.values.forEach { it.cancel() }; attempt.toolTimeouts.clear()
             if (pendingIDs.isNotEmpty()) emit(attempt, LiveEvent.ToolCancelled(pendingIDs))
             var recovered = false
+            var drainFirstClose = gracefulDrain
             for (backoff in listOf(250L, 750L, 1_500L)) {
                 if (!current(attempt) || attempt.closing.get()) return@launch
-                attempt.socketEpoch++; attempt.socket?.cancel(); attempt.socket = null
+                attempt.socketEpoch++
+                if (drainFirstClose) {
+                    attempt.socket?.close()
+                    drainFirstClose = false
+                }
+                attempt.socket?.cancel(); attempt.socket = null
                 delay(backoff)
                 try {
                     withTimeout(10_000) { open(attempt, resumed = true) }
@@ -581,6 +617,7 @@ internal class GeminiLiveTransport private constructor(
             if (recovered) {
                 attempt.ignoreUntilTurnComplete = false; attempt.modelActive = false; attempt.replyRequested = false; attempt.ready = true
                 emit(attempt, LiveEvent.Resumed) // No Ready, history, greeting or microphone replay.
+                if (attempt.pendingContext != null) flushContext(attempt)
             } else fail(attempt, attempt.openFailure ?: "Gemini could not resume this connection. Your local conversation is saved; start a new conversation to continue.")
         }
     }
@@ -660,7 +697,7 @@ internal class GeminiLiveTransport private constructor(
         val next = generation.incrementAndGet()
         if (attempt != null && attempt.cleaned.compareAndSet(false, true)) {
             attempt.closing.set(true); attempt.ready = false; attempt.socketEpoch++
-            attempt.scopeCompletion?.dispose(); attempt.goAway?.cancel(); attempt.reconnect?.cancel(); attempt.inputFinalizer?.cancel()
+            attempt.scopeCompletion?.dispose(); attempt.goAway?.cancel(); attempt.goAwayPending = false; attempt.goAwaySawBusy = false; attempt.reconnect?.cancel(); attempt.inputFinalizer?.cancel()
             attempt.toolTimeouts.values.forEach { it.cancel() }; attempt.toolTimeouts.clear(); attempt.pendingTools.clear()
             attempt.setupDone.cancel(); attempt.socket?.close(); attempt.socket?.cancel(); attempt.socket = null
             attempt.audio.close(); attempt.noiseGate?.reset(); attempt.turnAudioBuffer?.clear(); attempt.activeUserTurnStartMs = null
@@ -702,6 +739,8 @@ internal class GeminiLiveTransport private constructor(
         var resumable = false
         var handleAtNanos = 0L
         var goAway: Job? = null
+        var goAwayPending = false
+        var goAwaySawBusy = false
         var reconnect: Job? = null
         val seenTools = mutableSetOf<String>()
         val pendingTools = mutableMapOf<String, String>()

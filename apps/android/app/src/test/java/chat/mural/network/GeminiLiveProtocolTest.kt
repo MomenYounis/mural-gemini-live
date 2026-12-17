@@ -10,7 +10,7 @@ import org.junit.Test
 class GeminiLiveProtocolTest {
     @Test fun rawSetupUsesGenerationConfigAndVerbatimTranscription() {
         val setup = GeminiLiveProtocol.setup(GeminiLiveProtocol.Configuration(), "Practise English.")["setup"]!!.jsonObject
-        assertEquals("models/gemini-4-live", setup["model"]!!.jsonPrimitive.content)
+        assertEquals("models/gemini-live-1", setup["model"]!!.jsonPrimitive.content)
         assertEquals("AUDIO", setup["generationConfig"]!!.jsonObject["responseModalities"]!!.jsonArray.single().jsonPrimitive.content)
         assertEquals(1_024, setup["generationConfig"]!!.jsonObject["maxOutputTokens"]!!.jsonPrimitive.int)
         assertFalse(setup["generationConfig"]!!.jsonObject.containsKey("thinkingConfig"))
@@ -40,15 +40,55 @@ class GeminiLiveProtocolTest {
         assertEquals(setOf("topic", "query", "limit"), phraseParams.keys)
     }
 
-    @Test fun historyMapsAssistantToModelAndDoesNotGenerate() {
+    @Test fun historyMapsAssistantToModelForLegacyModelsAndUsesSystemContextForGeminiLive1() {
         val history = Json.parseToJsonElement("""[{"role":"assistant","content":"Hello"},{"role":"user","content":"مرحبا"}]""").jsonArray
-        val setup = GeminiLiveProtocol.setup(GeminiLiveProtocol.Configuration(), "Policy", hasHistory = true)["setup"]!!.jsonObject
-        assertTrue(setup["historyConfig"]!!.jsonObject["initialHistoryInClientContent"]!!.jsonPrimitive.boolean)
+
+        // gemini-live-1 omits unsupported setup.historyConfig and folds bounded transcript into systemInstruction.
+        val live1Setup = GeminiLiveProtocol.setup(
+            GeminiLiveProtocol.Configuration(model = "gemini-live-1"),
+            "Policy",
+            hasHistory = true,
+            history = history,
+        )["setup"]!!.jsonObject
+        assertFalse(live1Setup.containsKey("historyConfig"))
+        val live1System = live1Setup["systemInstruction"]!!.jsonObject["parts"]!!.jsonArray.single().jsonObject["text"]!!.jsonPrimitive.content
+        assertTrue(live1System.contains("Policy"))
+        assertTrue(live1System.contains("Tutor: Hello"))
+        assertTrue(live1System.contains("Learner: مرحبا"))
+        val live1Resumed = GeminiLiveProtocol.setup(
+            GeminiLiveProtocol.Configuration(model = "gemini-live-1"),
+            "Policy",
+            handle = "handle-placeholder",
+            hasHistory = true,
+            history = history,
+        )["setup"]!!.jsonObject
+        assertFalse(live1Resumed.containsKey("historyConfig"))
+        val live1ResumedSystem = live1Resumed["systemInstruction"]!!.jsonObject["parts"]!!.jsonArray.single().jsonObject["text"]!!.jsonPrimitive.content
+        assertFalse(live1ResumedSystem.contains("Tutor: Hello"))
+
+        // Existing selectable models (gemini-4-live, gemini-3.8-live) keep Bidi historyConfig and model-role seeding unchanged.
+        for (legacyModel in listOf("gemini-4-live", "gemini-3.8-live")) {
+            val setup = GeminiLiveProtocol.setup(
+                GeminiLiveProtocol.Configuration(model = legacyModel),
+                "Policy",
+                hasHistory = true,
+                history = history,
+            )["setup"]!!.jsonObject
+            assertTrue(setup["historyConfig"]!!.jsonObject["initialHistoryInClientContent"]!!.jsonPrimitive.boolean)
+            val systemText = setup["systemInstruction"]!!.jsonObject["parts"]!!.jsonArray.single().jsonObject["text"]!!.jsonPrimitive.content
+            assertEquals("Policy", systemText)
+            val resumed = GeminiLiveProtocol.setup(
+                GeminiLiveProtocol.Configuration(model = legacyModel),
+                "Policy",
+                handle = "handle-placeholder",
+                hasHistory = true,
+                history = history,
+            )["setup"]!!.jsonObject
+            assertFalse(resumed.containsKey("historyConfig"))
+        }
         val content = GeminiLiveProtocol.history(history)["clientContent"]!!.jsonObject
         assertEquals("model", content["turns"]!!.jsonArray[0].jsonObject["role"]!!.jsonPrimitive.content)
         assertTrue(content["turnComplete"]!!.jsonPrimitive.boolean)
-        val resumed = GeminiLiveProtocol.setup(GeminiLiveProtocol.Configuration(), "Policy", "handle-placeholder", true)["setup"]!!.jsonObject
-        assertFalse(resumed.containsKey("historyConfig"))
     }
 
     @Test fun textAndMuteUseSupportedInputOperations() {
@@ -198,19 +238,33 @@ class GeminiLiveProtocolTest {
         assertEquals("Aoede", voiceName)
     }
 
-    @Test fun liveModelsCatalogAndResolutionDefaultToGemini4AndAllowSwitchingTo38() {
-        assertEquals("gemini-4-live", GeminiLiveProtocol.DEFAULT_MODEL)
+    @Test fun liveModelsCatalogAndResolutionDefaultToGeminiLive1AndPreserveExistingModels() {
+        assertEquals("gemini-live-1", GeminiLiveProtocol.DEFAULT_MODEL)
         assertEquals(
-            listOf("gemini-4-live", "gemini-3.8-live"),
+            listOf("gemini-live-1", "gemini-4-live", "gemini-3.8-live"),
             GeminiLiveProtocol.LIVE_MODELS.map { it.id },
         )
-        assertEquals("gemini-4-live", GeminiLiveProtocol.resolveModel(null))
-        assertEquals("gemini-4-live", GeminiLiveProtocol.resolveModel(""))
+        assertEquals("gemini-live-1", GeminiLiveProtocol.resolveModel(null))
+        assertEquals("gemini-live-1", GeminiLiveProtocol.resolveModel(""))
+        assertEquals("gemini-live-1", GeminiLiveProtocol.resolveModel("  GEMINI-LIVE-1 "))
+        assertEquals("gemini-4-live", GeminiLiveProtocol.resolveModel("gemini-4-live"))
+        assertEquals("gemini-4-live", GeminiLiveProtocol.resolveModel("  GEMINI-4-LIVE "))
         assertEquals("gemini-3.8-live", GeminiLiveProtocol.resolveModel("gemini-3.8-live"))
         assertEquals("gemini-3.8-live", GeminiLiveProtocol.resolveModel("  GEMINI-3.8-LIVE "))
-        assertEquals("gemini-4-live", GeminiLiveProtocol.resolveModel("invalid model!", "gemini-4-live"))
+        assertEquals("gemini-live-1", GeminiLiveProtocol.resolveModel("invalid model!", "gemini-live-1"))
+        assertEquals("Gemini Live 1", GeminiLiveProtocol.modelDisplayName("gemini-live-1"))
         assertEquals("Gemini 4 Live", GeminiLiveProtocol.modelDisplayName("gemini-4-live"))
         assertEquals("Gemini 3.8 Live", GeminiLiveProtocol.modelDisplayName("gemini-3.8-live"))
+        assertFalse(GeminiLiveProtocol.supportsBidiHistoryConfig("gemini-live-1"))
+        assertFalse(GeminiLiveProtocol.supportsBidiHistoryConfig("GEMINI-LIVE-1-001"))
+        assertTrue(GeminiLiveProtocol.supportsBidiHistoryConfig("gemini-4-live"))
+        assertTrue(GeminiLiveProtocol.supportsBidiHistoryConfig("gemini-3.8-live"))
+
+        val gemini4Setup = GeminiLiveProtocol.setup(
+            GeminiLiveProtocol.Configuration(model = "gemini-4-live"),
+            "Practise English.",
+        )["setup"]!!.jsonObject
+        assertEquals("models/gemini-4-live", gemini4Setup["model"]!!.jsonPrimitive.content)
 
         val legacySetup = GeminiLiveProtocol.setup(
             GeminiLiveProtocol.Configuration(model = "gemini-3.8-live"),
